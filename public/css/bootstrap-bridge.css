@@ -645,8 +645,7 @@ body {
   border-color: var(--border);
   border-radius: var(--radius);
   height: 32px;
-  padding-top: 4px;
-  padding-bottom: 4px;
+  padding: 4px 30px 4px 10px;
 }
 .select-input.form-select:focus {
   border-color: var(--primary);
@@ -1672,11 +1671,12 @@ body.modal-open {
   .ts-input { font-size: 16px !important; min-height: 40px; }
   .ts-notes-btn { top: 8px; opacity: .85; }
   .res-table th:first-child { width: 180px !important; min-width: 180px; }
+  .schedule-table { --name-col: 132px; }
   .schedule-table th:first-child { width: 132px; min-width: 132px; }
   .schedule-table td:first-child { padding-left: 12px; padding-right: 8px; }
   .schedule-table .resource-cell { gap: 6px; }
   .schedule-table .resource-avatar { width: 28px; height: 28px; }
-  .schedule-grid { scroll-padding-inline-start: 132px; }
+  .schedule-grid { scroll-padding-left: 132px; }
   .btn-icon { min-width: 40px; min-height: 40px; }
   .col-actions .btn-icon, .pc-row-archived .col-actions button { opacity: 1; }
   .ts-footer .ts-sync-hint { flex: 1 1 180px; }

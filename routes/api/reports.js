@@ -2,7 +2,7 @@
  * reports.js routes
  */
 const express = require('express');
-const { isWorkingDay } = require('../../db/holidays');
+const { countWorkingDays } = require('../../db/holidays');
 const { L } = require('../../utils/server-i18n');
 
 module.exports = function register(router, ctx) {
@@ -28,14 +28,7 @@ router.get('/reports/utilization', (req, res) => {
   const rows = db.prepare(sql).all(start, end, start, end, start, end, entId);
 
   // Calculate working days in range (respecting Chinese holidays)
-  let workingDays = 0;
-  const d = new Date(start);
-  const endDate = new Date(end);
-  while (d <= endDate) {
-    const dateStr = d.toISOString().split('T')[0];
-    if (isWorkingDay(dateStr)) workingDays++;
-    d.setDate(d.getDate() + 1);
-  }
+  const workingDays = countWorkingDays(start, end);
 
   const result = rows.map(r => ({
     ...r,

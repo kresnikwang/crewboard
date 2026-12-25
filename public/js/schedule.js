@@ -293,10 +293,7 @@
     }
   }
 
-  function pushScheduleUndo(label, undoFn, optsOrType) {
-    var opts = (optsOrType && typeof optsOrType === 'object')
-      ? optsOrType
-      : { toastType: typeof optsOrType === 'string' ? optsOrType : 'success' };
+  function pushScheduleUndo(label, undoFn) {
     var ownerKey = currentUndoOwnerKey();
     if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
       _scheduleUndoStack = [];
@@ -309,7 +306,6 @@
     var entry = {
       label: label,
       undoFn: undoFn,
-      remapIds: typeof opts.remapIds === 'function' ? opts.remapIds : null,
       ownerKey: ownerKey,
       done: false,
       toastCtrl: null
@@ -318,7 +314,7 @@
     if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
 
     var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
-    entry.toastCtrl = toast(label, opts.toastType || 'success', {
+    entry.toastCtrl = toast(label, 'success', {
       actionLabel: t('schedule.undo'),
       actionHint: hint,
       duration: 6500,
@@ -328,19 +324,6 @@
     });
     _activeUndoToast = entry.toastCtrl;
     return entry;
-  }
-
-  function remapUndoStackIds(oldToNewMap) {
-    if (!oldToNewMap) return;
-    var keys = Object.keys(oldToNewMap);
-    if (!keys.length) return;
-    for (var i = 0; i < _scheduleUndoStack.length; i++) {
-      var entry = _scheduleUndoStack[i];
-      if (!entry || entry.done) continue;
-      if (typeof entry.remapIds === 'function') {
-        entry.remapIds(oldToNewMap);
-      }
-    }
   }
 
   function undoLastScheduleAction() {
@@ -357,128 +340,40 @@
   }
   window.undoLastScheduleAction = undoLastScheduleAction;
 
+  /** The fields undo compares, so it never overwrites someone else's newer change. */
+  var UNDO_GUARD_FIELDS = ['resource_id', 'project_id', 'project_scope_id', 'date', 'hours', 'is_tentative', 'notes'];
+
+  /** { [id]: fields } as the bookings look right now, for the API's `expected`. */
+  function expectedBookingState(bookings) {
+    var out = {};
+    bookings.forEach(function (b) {
+      var fields = {};
+      UNDO_GUARD_FIELDS.forEach(function (f) { fields[f] = b[f] == null ? null : b[f]; });
+      out[b.id] = fields;
+    });
+    return out;
+  }
+
   /**
-   * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
-   * Applies optimistic clones immediately, recreates contiguous segments on the server,
-   * restores any split_after markers, remaps old->new IDs across the undo stack,
-   * and reconciles IDs in place.
+   * Undo a delete/shorten. The rows reappear at once and the server puts back the
+   * originals, so ids, owner and split markers are unchanged.
    */
   async function restoreDeletedBookings(snapshots) {
     if (!snapshots || !snapshots.length) return;
-    var ridsMap = Object.create(null);
-    var tempByOldId = Object.create(null);
-    var tempClones = snapshots.map(function (b) {
-      ridsMap[b.resource_id] = true;
-      var clone = Object.assign({}, b, {
-        id: nextTempBookingId(),
-        _optimistic: true
-      });
-      if (b.id != null) tempByOldId[b.id] = clone;
-      return clone;
-    });
-    var affectedRids = Object.keys(ridsMap).map(Number);
-    var tempIds = tempClones.map(function (c) { return c.id; });
+    var ids = snapshots.map(function (b) { return b.id; });
+    var rids = snapshots.map(function (b) { return b.resource_id; });
+    var rows = snapshots.map(function (b) { return Object.assign({}, b, { _optimistic: true }); });
 
-    _allBookings = _allBookings.concat(tempClones);
-    renderScheduleRowsOptimistic(affectedRids, { highlightIds: tempIds });
-
-    // Group by (resource, project, scope, hours, tentative, notes) + contiguous dates
-    var buckets = Object.create(null);
-    snapshots.forEach(function (b) {
-      var key = [
-        b.resource_id,
-        b.project_id,
-        b.project_scope_id != null ? b.project_scope_id : '',
-        parseFloat(b.hours),
-        b.is_tentative ? 1 : 0,
-        b.notes || ''
-      ].join('|');
-      if (!buckets[key]) buckets[key] = [];
-      buckets[key].push(b);
-    });
-
+    _allBookings = _allBookings.concat(rows);
+    renderScheduleRowsOptimistic(rids, { highlightIds: ids });
     try {
-      var splitRestoreJobs = [];
-      var oldToNewMap = Object.create(null);
-      var allMatched = true;
-      var bucketKeys = Object.keys(buckets);
-      for (var bi = 0; bi < bucketKeys.length; bi++) {
-        var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
-          return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
-        });
-        // Partition into contiguous calendar date segments
-        var segs = [];
-        var curSeg = [list[0]];
-        for (var i = 1; i < list.length; i++) {
-          if (addDaysYmd(list[i - 1].date, 1) === list[i].date) {
-            curSeg.push(list[i]);
-          } else {
-            segs.push(curSeg);
-            curSeg = [list[i]];
-          }
-        }
-        segs.push(curSeg);
-
-        for (var si = 0; si < segs.length; si++) {
-          var seg = segs[si];
-          var first = seg[0];
-          var last = seg[seg.length - 1];
-          var res = await api('/api/bookings', {
-            method: 'POST',
-            body: {
-              resource_id: first.resource_id,
-              project_id: first.project_id,
-              project_scope_id: first.project_scope_id || null,
-              date: first.date,
-              end_date: last.date,
-              hours: first.hours,
-              notes: first.notes || '',
-              is_tentative: first.is_tentative ? 1 : 0,
-              force: true
-            }
-          });
-          var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
-          if (newIds.length === seg.length) {
-            for (var j = 0; j < seg.length; j++) {
-              var oldId = seg[j].id;
-              var newId = newIds[j];
-              if (oldId != null) {
-                oldToNewMap[oldId] = newId;
-                if (tempByOldId[oldId]) {
-                  tempByOldId[oldId].id = newId;
-                  delete tempByOldId[oldId]._optimistic;
-                }
-              }
-              if (seg[j].split_after === 1 || seg[j].split_after === true) {
-                splitRestoreJobs.push(newId);
-              }
-            }
-          } else {
-            allMatched = false;
-          }
-        }
-      }
-
-      for (var sj = 0; sj < splitRestoreJobs.length; sj++) {
-        await api('/api/bookings/' + splitRestoreJobs[sj], {
-          method: 'PUT',
-          body: { split_after: 1 }
-        });
-      }
-
-      remapUndoStackIds(oldToNewMap);
-      if (allMatched) {
-        invalidateScheduleApiCaches();
-        renderScheduleRowsOptimistic(affectedRids);
-      } else {
-        reloadAfterMutation(affectedRids);
-      }
+      await api('/api/bookings/restore', { method: 'POST', body: { ids: ids } });
+      rows.forEach(function (b) { delete b._optimistic; });
+      invalidateScheduleApiCaches();
+      renderScheduleRowsOptimistic(rids);
     } catch (err) {
-      // Rollback temp clones on error
-      var tempSet = Object.create(null);
-      tempIds.forEach(function (tid) { tempSet[tid] = true; });
-      _allBookings = _allBookings.filter(function (b) { return !tempSet[b.id]; });
-      renderScheduleRowsOptimistic(affectedRids);
+      removeBookingsByIds(ids);
+      renderScheduleRowsOptimistic(rids);
       throw err;
     }
   }
@@ -490,6 +385,27 @@
 
   /* schedule/02-load-render.js — part of schedule module (bundled into schedule.js) */
   var _lastHolidaysMap = {};
+  /** Latest utilization per person. Row redraws keep it current, so filtering never recounts. */
+  var _utilById = Object.create(null);
+
+  /** Same rule as Reports: public holidays are off, make-up weekends are working days. */
+  function isScheduleWorkday(d) {
+    var holiday = _lastHolidaysMap[fmt(d)];
+    return holiday ? holiday.type === 'workday' : !isWeekend(d);
+  }
+
+  /** Booked ÷ capacity over the whole team, as in Reports (not a mean of percentages). */
+  function teamUtilizationPct(members) {
+    var booked = 0;
+    var capacity = 0;
+    members.forEach(function (m) {
+      var util = _utilById[m.id];
+      if (!util) return;
+      booked += util.booked;
+      capacity += util.capacity;
+    });
+    return capacity > 0 ? Math.round((booked / capacity) * 100) : 0;
+  }
 
   function buildResourceUtilHTML(util) {
     if (!util) return '';
@@ -514,68 +430,65 @@
     return weekDates(start);
   }
 
-  function renderCurrentScheduleGrid(days, resources, bookings, leave, hMap, opts) {
-    opts = opts || {};
-    var isMonth = state.scheduleView === 'month';
-
-    var bMap = {};
+  /** Bookings grouped by "resourceId_date", the key every row builder uses. */
+  function groupBookingsByCell(bookings) {
+    var map = {};
     bookings.forEach(function (b) {
       var key = b.resource_id + '_' + b.date;
-      if (!bMap[key]) bMap[key] = [];
-      bMap[key].push(b);
+      (map[key] = map[key] || []).push(b);
     });
+    return map;
+  }
 
-    var lMap = {};
-    leave.forEach(function (l) {
-      var key = l.resource_id + '_' + l.date;
-      lMap[key] = l;
-    });
+  function mapLeaveByCell(leave) {
+    var map = {};
+    leave.forEach(function (l) { map[l.resource_id + '_' + l.date] = l; });
+    return map;
+  }
 
-    var filterRes = typeof getFilteredResources === 'function'
-      ? getFilteredResources(resources, days, bMap)
-      : { resources: resources, utilById: Object.create(null) };
-    var visibleResources = filterRes.resources;
-    var utilById = filterRes.utilById;
+  function teamNameOf(resource) {
+    return resource.team || t('manage.ungrouped');
+  }
 
-    var teams = {};
-    visibleResources.forEach(function (r) {
-      var tm = r.team || t('manage.ungrouped');
-      if (!teams[tm]) teams[tm] = [];
-      teams[tm].push(r);
-    });
-
-    var html;
-    if (visibleResources.length === 0 && (resources || []).length > 0) {
-      html = '<div class="sched-empty-state">' +
-        '<p>' + esc(t('schedule.no_filter_match')) + '</p>' +
-        '<button type="button" class="btn btn-outline btn-sm sched-empty-reset">' + esc(t('schedule.filter_clear')) + '</button>' +
-      '</div>';
-    } else if (isMonth) {
-      html = buildMonthView(days, teams, bMap, lMap, hMap, visibleResources, utilById);
-    } else {
-      html = buildHeaderHTML(days, hMap);
-      html += buildBodyHTML(days, teams, bMap, lMap, utilById);
-      html += '</tbody></table>';
-    }
-
+  /** Draw every person once. Filters and collapsed teams then only hide rows. */
+  function renderCurrentScheduleGrid(days, resources, bookings, leave, hMap, opts) {
+    opts = opts || {};
     var grid = document.getElementById('schedule-grid');
     if (!grid) return;
+    var isMonth = state.scheduleView === 'month';
+    var bMap = groupBookingsByCell(bookings);
+    var lMap = mapLeaveByCell(leave);
+
+    _utilById = Object.create(null);
+    var teams = {};
+    (resources || []).forEach(function (r) {
+      _utilById[r.id] = computeResourceUtilization(r, days, bMap);
+      var tm = teamNameOf(r);
+      (teams[tm] = teams[tm] || []).push(r);
+    });
+
+    var html = isMonth
+      ? buildMonthView(days, teams, bMap, lMap, hMap)
+      : buildHeaderHTML(days, hMap) + buildBodyHTML(days, teams, bMap, lMap) + '</tbody></table>';
+    html += '<div class="sched-empty-state" hidden>' +
+      '<p>' + esc(t('schedule.no_filter_match')) + '</p>' +
+      '<button type="button" class="btn btn-outline btn-sm sched-empty-reset">' + esc(t('schedule.filter_clear')) + '</button>' +
+    '</div>';
 
     var prevScrollTop = grid.scrollTop || 0;
     var prevScrollLeft = grid.scrollLeft || 0;
     var monthScrollEl = grid.querySelector('.month-scroll');
     var prevMonthTop = monthScrollEl ? monthScrollEl.scrollTop : 0;
     var prevMonthLeft = monthScrollEl ? monthScrollEl.scrollLeft : 0;
+    var hadFocus = grid.contains(document.activeElement);
 
     grid.innerHTML = html;
     grid.style.overflow = isMonth ? 'hidden' : '';
-
-    if (typeof applyProjectSpotlight === 'function') {
-      applyProjectSpotlight();
-    }
+    applyProjectSpotlight();
+    applyScheduleFilters();
+    syncGridTabStop(hadFocus);
 
     requestAnimationFrame(function () {
-      if (!grid) return;
       if (isMonth) {
         var ms = grid.querySelector('.month-scroll');
         if (ms) {
@@ -592,21 +505,39 @@
           grid._mobileTodayView = opts.viewKey;
         }
       }
+      if (hadFocus && grid.contains(document.activeElement)) {
+        document.activeElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     });
   }
 
-  window.rerenderScheduleFromCache = function rerenderScheduleFromCache() {
-    if (state.currentPage !== 'schedule') return;
+  /**
+   * Redraw some people's rows from `_allBookings` / `_allLeave`.
+   * Returns false when one of them has no row (new or removed person).
+   */
+  function patchScheduleRows(resourceIds) {
+    var grid = document.getElementById('schedule-grid');
     var days = getCurrentViewDays();
-    renderCurrentScheduleGrid(
-      days,
-      state.resources || [],
-      _allBookings || [],
-      _allLeave || [],
-      _lastHolidaysMap || {},
-      { changedView: false, viewKey: _renderedScheduleKey }
-    );
-  };
+    var bMap = groupBookingsByCell(_allBookings);
+    var lMap = mapLeaveByCell(_allLeave);
+    var buildRow = state.scheduleView === 'month' ? buildMonthResourceRow : buildResourceRow;
+    var hadFocus = grid.contains(document.activeElement);
+    var complete = true;
+    resourceIds.forEach(function (rid) {
+      var r = getResourceObj(rid);
+      var tr = grid.querySelector('tr[data-rid="' + rid + '"]');
+      if (!r || !tr) {
+        complete = false;
+        return;
+      }
+      _utilById[rid] = computeResourceUtilization(r, days, bMap);
+      tr.outerHTML = buildRow(r, days, bMap, lMap, _utilById[rid]);
+    });
+    syncScheduleRows();
+    applyProjectSpotlight();
+    syncGridTabStop(hadFocus && !grid.contains(document.activeElement));
+    return complete;
+  }
 
   window.loadSchedule = async function loadSchedule() {
     if (loadSchedule._isLoading) return;
@@ -618,17 +549,7 @@
     if (state.currentPage === 'schedule') window.syncPageUrl(true);
 
     var isMonth = state.scheduleView === 'month';
-    var days;
-    if (isMonth) {
-      days = [];
-      for (var w = 0; w < MONTH_WEEKS; w++) {
-        for (var d = 0; d < 7; d++) {
-          days.push(addDays(state.scheduleWeekStart, w * 7 + d));
-        }
-      }
-    } else {
-      days = weekDates(state.scheduleWeekStart);
-    }
+    var days = getCurrentViewDays();
 
     var startStr = fmt(days[0]);
     var endStr   = fmt(days[days.length - 1]);
@@ -733,16 +654,7 @@
     if (!state.scheduleWeekStart) {
       state.scheduleWeekStart = getMonday(new Date());
     }
-    var isMonth = state.scheduleView === 'month';
-    var days;
-    if (isMonth) {
-      days = [];
-      for (var w = 0; w < MONTH_WEEKS; w++) {
-        for (var d = 0; d < 7; d++) days.push(addDays(state.scheduleWeekStart, w * 7 + d));
-      }
-    } else {
-      days = weekDates(state.scheduleWeekStart);
-    }
+    var days = getCurrentViewDays();
     var startStr = fmt(days[0]);
     var endStr = fmt(days[days.length - 1]);
     var url = '/api/schedule-data?start=' + startStr + '&end=' + endStr;
@@ -777,46 +689,10 @@
     // The cache contains a complete view, never just the refreshed subset.
     if (window.apiCache) window.apiCache.set(url, { resources: resources, bookings: bookings, leave: leave, holidays: holidays });
 
-    var bMap = {};
-    bookings.forEach(function (b) {
-      var key = b.resource_id + '_' + b.date;
-      if (!bMap[key]) bMap[key] = [];
-      bMap[key].push(b);
+    var allReturned = rids.every(function (rid) {
+      return partial.resources.some(function (r) { return r.id === rid; });
     });
-    var lMap = {};
-    leave.forEach(function (l) {
-      lMap[l.resource_id + '_' + l.date] = l;
-    });
-
-    var missing = false;
-    rids.forEach(function (rid) {
-      var r = partial.resources.find(function (x) { return x.id === rid; });
-      if (!r) {
-        missing = true;
-        return;
-      }
-      var util = typeof computeResourceUtilization === 'function'
-        ? computeResourceUtilization(r, days, bMap)
-        : null;
-      var rowHtml = isMonth
-        ? buildMonthResourceRow(r, days, bMap, lMap, util)
-        : buildResourceRow(r, days, bMap, lMap, util);
-
-      var sel = isMonth
-        ? '.m-day-cell[data-resource="' + rid + '"]'
-        : '.booking-cell[data-resource="' + rid + '"]';
-      var cell = document.querySelector(sel);
-      var tr = cell && cell.closest('tr');
-      if (!tr) {
-        missing = true;
-        return;
-      }
-      tr.outerHTML = rowHtml;
-    });
-
-    if (typeof applyProjectSpotlight === 'function') applyProjectSpotlight();
-
-    if (missing) {
+    if (!patchScheduleRows(rids) || !allReturned) {
       // Missing/new/inactive rows require a fresh complete resource list.
       if (window.apiCache) window.apiCache.invalidate(url);
       scheduleLoadSchedule({ immediate: true });
@@ -842,48 +718,7 @@
 
     rebuildBookingIndex(_allBookings);
 
-    var isMonth = state.scheduleView === 'month';
-    var start = state.scheduleWeekStart || getMonday(new Date());
-    var days;
-    if (isMonth) {
-      days = [];
-      for (var w = 0; w < MONTH_WEEKS; w++) {
-        for (var d = 0; d < 7; d++) days.push(addDays(start, w * 7 + d));
-      }
-    } else {
-      days = weekDates(start);
-    }
-
-    var bMap = {};
-    _allBookings.forEach(function (b) {
-      var key = b.resource_id + '_' + b.date;
-      if (!bMap[key]) bMap[key] = [];
-      bMap[key].push(b);
-    });
-    var lMap = {};
-    _allLeave.forEach(function (l) {
-      lMap[l.resource_id + '_' + l.date] = l;
-    });
-
-    var resources = state.resources || [];
-    rids.forEach(function (rid) {
-      var r = resources.find(function (x) { return x.id === rid; });
-      if (!r) return;
-      var sel = isMonth
-        ? '.m-day-cell[data-resource="' + rid + '"]'
-        : '.booking-cell[data-resource="' + rid + '"]';
-      var cell = document.querySelector(sel);
-      var tr = cell && cell.closest('tr');
-      if (!tr) return;
-      var util = typeof computeResourceUtilization === 'function'
-        ? computeResourceUtilization(r, days, bMap)
-        : null;
-      tr.outerHTML = isMonth
-        ? buildMonthResourceRow(r, days, bMap, lMap, util)
-        : buildResourceRow(r, days, bMap, lMap, util);
-    });
-
-    if (typeof applyProjectSpotlight === 'function') applyProjectSpotlight();
+    patchScheduleRows(rids);
 
     var highlightIds = opts.highlightIds;
     if (highlightIds && highlightIds.length) {
@@ -905,7 +740,7 @@
      Table header builder
      -------------------------------------------------- */
   function buildHeaderHTML(days, hMap) {
-    var html = '<table class="schedule-table"><thead><tr><th>' + t('schedule.resource') + '</th>';
+    var html = '<table class="schedule-table" role="grid" aria-label="' + escAttr(t('schedule.title')) + '"><thead><tr><th>' + t('schedule.resource') + '</th>';
     days.forEach(function (d) {
       var cls = [];
       if (isToday(d))   cls.push('today');
@@ -930,282 +765,145 @@
   /* --------------------------------------------------
      Table body builder
      -------------------------------------------------- */
-  function buildBodyHTML(days, teams, bMap, lMap, utilById) {
-    var html = '';
+  function buildBodyHTML(days, teams, bMap, lMap) {
+    return Object.keys(teams).map(function (teamName) {
+      return buildTeamRowHTML(teamName, 'team-divider', '', days.length) +
+        teams[teamName].map(function (r) { return buildResourceRow(r, days, bMap, lMap, _utilById[r.id]); }).join('');
+    }).join('');
+  }
 
-    Object.keys(teams).forEach(function (teamName) {
-      var members = teams[teamName];
-      var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-      var avgPct = 0;
-      if (utilById && members.length) {
-        var sumPct = 0;
-        members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
-        avgPct = Math.round(sumPct / members.length);
-      }
-      html += '<tr class="team-divider is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td>' +
-        '<div class="team-header-inner">' +
-          '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-          '<span class="team-label">' + esc(teamName) + '</span>' +
-          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
-        '</div></td>';
-      for (var di = 0; di < days.length; di++) html += '<td></td>';
-      html += '</tr>';
-      if (!collapsed) {
-        members.forEach(function (r) {
-          html += buildResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
-        });
-      }
-    });
-
-    return html;
+  /** Team heading with its collapse button; syncScheduleRows() fills in the numbers. */
+  function buildTeamRowHTML(teamName, rowCls, cellCls, dayCount) {
+    return '<tr class="' + rowCls + ' is-collapsible" data-team="' + escAttr(teamName) + '"><td class="' + cellCls + '">' +
+      '<button type="button" class="team-header-inner" tabindex="-1" aria-expanded="true">' +
+        '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+        '<span class="team-label">' + esc(teamName) + '</span>' +
+        '<span class="team-meta"></span>' +
+      '</button></td>' + '<td></td>'.repeat(dayCount) + '</tr>';
   }
 
   /* --------------------------------------------------
-     Detect continuous booking spans for a resource.
-     Returns a map: bookingId -> { cls, showText, spanLen, sortIdx }
-     A span is consecutive days with same (project_id, hours, is_tentative).
-
-     Vertical order is a STABLE key (project → hours → tentative → scope → id)
-     applied the same way every day, so concurrent bars never swap tracks mid-week.
+     Continuous bars and their lanes
      -------------------------------------------------- */
-  function detectSpans(resourceId, days, bMap) {
-    var info = {};
-    var dateFmts = days.map(fmt);
 
-    // Build raw booking lists per day
-    var rawDayLists = dateFmts.map(function (dateStr) {
-      var key = resourceId + '_' + dateStr;
-      return (bMap[key] || []).slice();
-    });
-
-    // Helper: find booking for a specific date from _allBookings (not just current view)
-    var matchFnBuilder = function (b) {
-      return function (other) {
-        return other.project_id === b.project_id &&
-               parseFloat(other.hours) === parseFloat(b.hours) &&
-               !!other.is_tentative === !!b.is_tentative;
-      };
-    };
-
-    // Helper: check if there's a booking on a specific date (from _allBookings, not just current view)
-    var hasBookingOnDate = function (dateStr, matchFn) {
-      return !!findBookingOnDate(resourceId, dateStr, matchFn);
-    };
-
-    /** Stable vertical order key — same for every day this booking appears. */
-    var stableSortKey = function (b) {
-      // project first so each project keeps a fixed track relative to others
-      var scope = b.project_scope_id != null ? Number(b.project_scope_id) : 0;
-      return [
-        Number(b.project_id) || 0,
-        parseFloat(b.hours) || 0,
-        b.is_tentative ? 1 : 0,
-        scope,
-        Number(b.id) || 0
-      ];
-    };
-    var cmpKeys = function (ka, kb) {
-      for (var i = 0; i < ka.length; i++) {
-        if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
-      }
-      return 0;
-    };
-
-    // First pass: identify all spans and calculate their lengths (using full dataset)
-    var spanLengths = {};
-    var spanStartDate = {};
-    var spanEndDate = {};
-    var processed = {};
-
-    for (var di = 0; di < dateFmts.length; di++) {
-      rawDayLists[di].forEach(function (b) {
-        if (processed[b.id]) return;
-
-        var matchFn = matchFnBuilder(b);
-        var spanIds = [b.id];
-        var startDate = b.date;
-        var endDate = b.date;
-
-        var prevDate = new Date(b.date);
-        prevDate.setDate(prevDate.getDate() - 1);
-        while (true) {
-          var prevDateStr = fmt(prevDate);
-          var prevBooking = findBookingOnDate(resourceId, prevDateStr, matchFn);
-          if (!prevBooking) break;
-          if (prevBooking.split_after === 1 || prevBooking.split_after === true) break;
-          spanIds.unshift(prevBooking.id);
-          startDate = prevDateStr;
-          prevDate.setDate(prevDate.getDate() - 1);
-        }
-
-        var nextDate = new Date(b.date);
-        nextDate.setDate(nextDate.getDate() + 1);
-        while (true) {
-          var nextDateStr = fmt(nextDate);
-          var nextBooking = findBookingOnDate(resourceId, nextDateStr, matchFn);
-          if (!nextBooking) break;
-          var currBooking = _bookingById[spanIds[spanIds.length - 1]];
-          if (currBooking && (currBooking.split_after === 1 || currBooking.split_after === true)) break;
-          spanIds.push(nextBooking.id);
-          endDate = nextDateStr;
-          nextDate.setDate(nextDate.getDate() + 1);
-        }
-
-        spanIds.forEach(function (id) {
-          spanLengths[id] = spanIds.length;
-          spanStartDate[id] = startDate;
-          spanEndDate[id] = endDate;
-          processed[id] = true;
-        });
-      });
-    }
-
-    // Second pass: stable rank among all bookings on this resource (for sortIdx).
-    // Use min id per (project, hours, tentative, scope) so all days of that track share one rank.
-    var trackKeyOf = function (b) {
-      return [
-        Number(b.project_id) || 0,
-        parseFloat(b.hours) || 0,
-        b.is_tentative ? 1 : 0,
-        b.project_scope_id != null ? Number(b.project_scope_id) : 0
-      ].join('|');
-    };
-    var trackRank = {}; // trackKey -> rank
-    var trackList = [];
-    var seenTrack = {};
-    rawDayLists.forEach(function (list) {
-      list.forEach(function (b) {
-        var tk = trackKeyOf(b);
-        if (seenTrack[tk]) return;
-        seenTrack[tk] = true;
-        trackList.push({ key: tk, sample: b });
-      });
-    });
-    trackList.sort(function (a, b) { return cmpKeys(stableSortKey(a.sample), stableSortKey(b.sample)); });
-    trackList.forEach(function (t, i) { trackRank[t.key] = i; });
-
-    // Third pass: assign span classes; sortIdx = stable track rank
-    for (var di3 = 0; di3 < dateFmts.length; di3++) {
-      rawDayLists[di3].forEach(function (b) {
-        var matchFn = matchFnBuilder(b);
-        var bDate = b.date;
-        var startDate = spanStartDate[b.id] || bDate;
-        var endDate = spanEndDate[b.id] || bDate;
-        var rank = trackRank[trackKeyOf(b)];
-        if (rank == null) rank = 999;
-
-        var prevDate = new Date(bDate);
-        prevDate.setDate(prevDate.getDate() - 1);
-        var prevDateStr = fmt(prevDate);
-        var hasPrev = prevDateStr >= startDate && prevDateStr < bDate &&
-                      hasBookingOnDate(prevDateStr, matchFn);
-
-        var nextDate = new Date(bDate);
-        nextDate.setDate(nextDate.getDate() + 1);
-        var nextDateStr = fmt(nextDate);
-        var hasNext = nextDateStr > bDate && nextDateStr <= endDate &&
-                      hasBookingOnDate(nextDateStr, matchFn);
-
-        var isAfterSplit = false;
-        if (hasPrev) {
-          var prevBooking = findBookingOnDate(resourceId, prevDateStr, matchFn);
-          isAfterSplit = prevBooking && (prevBooking.split_after === 1 || prevBooking.split_after === true);
-        }
-
-        var isSplitPoint = b.split_after === 1 || b.split_after === true;
-        var effectiveHasNext = hasNext && !isSplitPoint;
-        var effectiveHasPrev = hasPrev && !isAfterSplit;
-
-        var cls = null;
-        if (effectiveHasPrev && effectiveHasNext) {
-          cls = 'span-m';
-        } else if (effectiveHasPrev && !effectiveHasNext) {
-          cls = 'span-e';
-        } else if (!effectiveHasPrev && effectiveHasNext) {
-          cls = 'span-s';
-        }
-
-        info[b.id] = {
-          cls: cls,
-          showText: true,
-          spanLen: spanLengths[b.id] || 1,
-          sortIdx: rank
-        };
-      });
-    }
-    return info;
+  /** Bookings on neighbouring days that belong to one continuous bar. */
+  function isSameTrack(a, b) {
+    return a.project_id === b.project_id &&
+      (a.project_scope_id || null) === (b.project_scope_id || null) &&
+      parseFloat(a.hours) === parseFloat(b.hours) &&
+      !!a.is_tentative === !!b.is_tentative;
   }
 
-  /* --------------------------------------------------
-     Find the contiguous booking span containing `booking`.
-     Mirrors detectSpans / splitBooking:
-     - same resource + project + hours + is_tentative
-     - only consecutive calendar days (dayDiff === 1), NOT weekend bridging
-     - respects split_after markers
-     Always returns at least [booking] when booking is valid.
-     -------------------------------------------------- */
+  /**
+   * The continuous bar containing `booking`, first day to last. Only consecutive
+   * calendar days join up, and a split marker ends the bar. Rendering, dragging,
+   * splitting and span deletes all use this, so they agree on what a bar is.
+   */
   function findBookingSpanSegment(booking) {
     if (!booking) return [];
-
-    var resourceId = booking.resource_id;
-    var targetProject = booking.project_id;
-    var targetHours = parseFloat(booking.hours);
-    var targetTentative = !!booking.is_tentative;
-    var matchFn = function (b) {
-      return b.project_id === targetProject &&
-             parseFloat(b.hours) === targetHours &&
-             !!b.is_tentative === targetTentative;
-    };
-
-    // Walk backward to span start (indexed by resource+date)
-    var spanStart = new Date(booking.date);
-    while (true) {
-      var prevD = new Date(spanStart);
-      prevD.setDate(prevD.getDate() - 1);
-      var prevStr = fmt(prevD);
-      var prevBk = findBookingOnDate(resourceId, prevStr, matchFn);
-      if (!prevBk) break;
-      if (prevBk.split_after === 1 || prevBk.split_after === true) break;
-      spanStart = prevD;
+    var sameTrack = function (other) { return isSameTrack(booking, other); };
+    var segment = [booking];
+    var other;
+    while ((other = findBookingOnDate(booking.resource_id, addDaysYmd(segment[0].date, -1), sameTrack)) && !other.split_after) {
+      segment.unshift(other);
     }
-
-    // Walk forward from span start, collecting bookings
-    var segment = [];
-    var cur = new Date(spanStart);
-    while (true) {
-      var curStr = fmt(cur);
-      var curBk = findBookingOnDate(resourceId, curStr, matchFn);
-      if (!curBk) break;
-      segment.push(curBk);
-      if (curBk.split_after === 1 || curBk.split_after === true) break;
-      cur.setDate(cur.getDate() + 1);
+    var last = booking;
+    while (!last.split_after && (other = findBookingOnDate(booking.resource_id, addDaysYmd(last.date, 1), sameTrack))) {
+      segment.push(other);
+      last = other;
     }
-
-    if (segment.length === 0) return [booking];
-    if (!segment.some(function (b) { return b.id === booking.id; })) return [booking];
     return segment;
   }
 
-  /* --------------------------------------------------
-     Get span group for a booking: returns array of bookings
-     that form a continuous span with same (project_id, hours, is_tentative)
-     Respects visual split markers (span-e ends a group)
-     Only returns multi-day groups (null for solo bookings) — used by edit modal.
-     -------------------------------------------------- */
-  function getSpanGroup(bookingId, bMap, days) {
-    var target = _bookingById[bookingId] || _allBookings.find(function (b) { return b.id === bookingId; });
-    if (!target) return null;
+  /**
+   * Lay out one person's bars. Returns bookingId -> { cls, lane, labelDays }:
+   *   cls       span-s / span-m / span-e, or '' for a single day
+   *   lane      vertical slot; a bar keeps the same one on every day it covers
+   *   labelDays days the name can spread over, on the bar's first visible day only
+   */
+  function layoutResourceBars(resourceId, days, bMap, lMap) {
+    var info = {};
+    var dates = days.map(fmt);
+    var bars = [];
+    dates.forEach(function (dateStr, dayIdx) {
+      (bMap[resourceId + '_' + dateStr] || []).forEach(function (b) {
+        if (info[b.id]) return;
+        // From this day to the end of the bar or the view. A day already laid out
+        // belongs to another bar (possible with old duplicate rows).
+        var visible = [];
+        findBookingSpanSegment(b).every(function (x) {
+          if (x.date < dateStr) return true;
+          if (x.date > dates[dates.length - 1] || info[x.id]) return false;
+          visible.push(x);
+          return true;
+        });
+        visible.forEach(function (x, i) {
+          var cls = '';
+          if (visible.length > 1) cls = i === 0 ? 'span-s' : (i === visible.length - 1 ? 'span-e' : 'span-m');
+          info[x.id] = { cls: cls, lane: 0, labelDays: i === 0 ? visible.length : 0 };
+        });
+        bars.push({ start: dayIdx, bookings: visible, first: b });
+      });
+    });
 
-    var group = findBookingSpanSegment(target);
-    if (!group || group.length <= 1) return null;
+    // Longest first within a day, then a fixed order, so a redraw never reshuffles
+    bars.sort(function (a, b) {
+      return a.start - b.start || b.bookings.length - a.bookings.length ||
+        a.first.project_id - b.first.project_id || a.first.id - b.first.id;
+    });
+    // Leave is always drawn first, so it owns the top lane on its days
+    var taken = dates.map(function (dateStr) { return lMap[resourceId + '_' + dateStr] ? [true] : []; });
+    var laneOfProject = {};
+    bars.forEach(function (bar) {
+      var isFree = function (lane) {
+        return bar.bookings.every(function (_, i) { return !taken[bar.start + i][lane]; });
+      };
+      // Prefer the lane this project already uses in the row
+      var lane = laneOfProject[bar.first.project_id];
+      if (lane === undefined || !isFree(lane)) {
+        lane = 0;
+        while (!isFree(lane)) lane++;
+      }
+      if (laneOfProject[bar.first.project_id] === undefined) laneOfProject[bar.first.project_id] = lane;
+      bar.bookings.forEach(function (b, i) {
+        taken[bar.start + i][lane] = true;
+        info[b.id].lane = lane;
+      });
+    });
+    return info;
+  }
 
-    // Optionally restrict to bookings visible in current view (edit modal context)
-    if (days && days.length) {
-      var dateFmts = days.map(fmt);
-      group = group.filter(function (b) { return dateFmts.indexOf(b.date) >= 0; });
-      if (group.length <= 1) return null;
-    }
-    return group;
+  /** One day's blocks in lane order, with spacers holding the empty lanes above them. */
+  function buildLanesHTML(dayBookings, layout, hasLeave, buildBlock) {
+    var html = '';
+    var nextLane = hasLeave ? 1 : 0;
+    dayBookings.slice().sort(function (a, b) {
+      return layout[a.id].lane - layout[b.id].lane;
+    }).forEach(function (b) {
+      for (; nextLane < layout[b.id].lane; nextLane++) html += '<div class="lane-spacer"></div>';
+      html += buildBlock(b, layout[b.id]);
+      nextLane++;
+    });
+    return html;
+  }
+
+  /** Hours and project, written once and spread along the whole bar. */
+  function buildBarLabelHTML(b, bar) {
+    if (!bar.labelDays) return '';
+    return '<div class="bar-label" style="--bar-days:' + bar.labelDays + '"><span class="bar-label-text">' +
+      '<span class="booking-hours">' + b.hours + 'h</span> ' +
+      '<span class="booking-project">' + esc(b.project_name + (b.scope_name ? ' - ' + b.scope_name : '')) + '</span>' +
+    '</span></div>';
+  }
+
+  /** Resize handles on the bar's ends, scissors on the seams between its days. */
+  function buildBarHandlesHTML(b, bar) {
+    var isStart = !bar.cls || bar.cls === 'span-s';
+    var isEnd = !bar.cls || bar.cls === 'span-e';
+    return (isStart ? '<div class="resize-handle-left"></div>' : '') +
+      (isEnd
+        ? '<div class="resize-handle"></div>'
+        : '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>');
   }
 
   /* --------------------------------------------------
@@ -1217,8 +915,8 @@
       ? '<img class="resource-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
       : '<div class="resource-avatar" style="background:' + (r.color || '#3B7DDD') + '">' + initial + '</div>';
 
-    var html = '<tr>' +
-      '<td><div class="resource-cell">' +
+    var html = '<tr data-rid="' + r.id + '">' +
+      '<td role="rowheader"><div class="resource-cell">' +
         avatarHtml +
         '<div class="resource-info">' +
           '<div class="resource-name">' + esc(r.name) + '</div>' +
@@ -1227,20 +925,14 @@
         '</div>' +
       '</div></td>';
 
-    // Detect spans for continuous bar rendering
-    var spanInfo = detectSpans(r.id, days, bMap);
+    var layout = layoutResourceBars(r.id, days, bMap, lMap);
     var canBookRow = typeof canBookForResource === 'function' ? canBookForResource(r.id) : true;
     var capPerDay = r.hours_per_day || 8;
 
     days.forEach(function (d) {
       var dateStr = fmt(d);
       var key = r.id + '_' + dateStr;
-      var dayBookings = (bMap[key] || []).slice().sort(function (a, b) {
-        // sortIdx = stable lane across the whole resource row (no mid-week crossing)
-        var idxA = (spanInfo[a.id] && spanInfo[a.id].sortIdx !== undefined) ? spanInfo[a.id].sortIdx : 999;
-        var idxB = (spanInfo[b.id] && spanInfo[b.id].sortIdx !== undefined) ? spanInfo[b.id].sortIdx : 999;
-        return idxA - idxB;
-      });
+      var dayBookings = bMap[key] || [];
       var dayLeave    = lMap[key];
 
       var totalH = 0;
@@ -1272,40 +964,19 @@
       }
 
       /* booking blocks */
-      dayBookings.forEach(function (b) {
-        var tentCls = b.is_tentative ? ' tentative' : '';
-        var syncCls = (b._optimistic || b.id < 0) ? ' booking-syncing' : '';
+      html += buildLanesHTML(dayBookings, layout, !!dayLeave, function (b, bar) {
         var projColor = b.project_color || '#6366F1';
-        var bgColor = projColor + '30';
-
-        var si = spanInfo[b.id];
-        var spanCls = si && si.cls ? ' ' + si.cls : '';
-        var showText = si ? si.showText : true;
-        var hasBorderLeft = !si || si.cls === 'span-s' || !si.cls;
-        var borderStyle = hasBorderLeft ? 'border-left:3px solid ' + projColor + ';' : '';
-
-        html += '<div class="booking-block' + tentCls + spanCls + syncCls + '"' +
-          ' style="background:' + bgColor + ';' + borderStyle + '"' +
+        var isStart = !bar.cls || bar.cls === 'span-s';
+        var cls = 'booking-block' + (b.is_tentative ? ' tentative' : '') + (bar.cls ? ' ' + bar.cls : '') +
+          (bar.labelDays ? ' has-label' : '') + ((b._optimistic || b.id < 0) ? ' booking-syncing' : '');
+        return '<div class="' + cls + '"' +
+          ' style="background:' + projColor + '30;' + (isStart ? 'border-left:3px solid ' + projColor + ';' : '') + '"' +
           ' data-booking-id="' + b.id + '"' +
           ' data-project-id="' + b.project_id + '"' +
           ' data-resource-id="' + b.resource_id + '"' +
-          ' data-date="' + b.date + '">';
-
-        if (hasBorderLeft) {
-          html += '<div class="resize-handle-left"></div>';
-        }
-        if (showText) {
-          var displayProj = b.project_name + (b.scope_name ? ' - ' + b.scope_name : '');
-          html += '<span class="booking-hours">' + b.hours + 'h</span> ' +
-            '<span class="booking-project">' + esc(truncate(displayProj, 25)) + '</span>';
-        }
-        if (!si || si.cls === 'span-e' || !si.cls) {
-          html += '<div class="resize-handle"></div>';
-        }
-        if (si && (si.cls === 'span-s' || si.cls === 'span-m')) {
-          html += '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>';
-        }
-        html += '</div>';
+          ' data-date="' + b.date + '">' +
+          buildBarLabelHTML(b, bar) + buildBarHandlesHTML(b, bar) +
+        '</div>';
       });
 
       if (totalH > 0) {
@@ -1407,23 +1078,18 @@
 
     if (realIds.length > 0) {
       var idsToUndo = realIds.slice();
+      var expected = realIds.length === tempBookings.length ? expectedBookingState(tempBookings) : undefined;
       pushScheduleUndo(undoLabel, async function () {
         var snap = _allBookings.filter(function (b) { return idsToUndo.indexOf(b.id) >= 0; });
         removeBookingsByIds(idsToUndo);
         renderScheduleRowsOptimistic(rid);
         try {
-          await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo } });
+          await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo, expected: expected } });
           invalidateScheduleApiCaches();
         } catch (err) {
           if (snap.length) _allBookings = _allBookings.concat(snap);
           renderScheduleRowsOptimistic(rid);
           throw err;
-        }
-      }, {
-        remapIds: function (idMap) {
-          for (var i = 0; i < idsToUndo.length; i++) {
-            if (idMap[idsToUndo[i]] != null) idsToUndo[i] = idMap[idsToUndo[i]];
-          }
         }
       });
     } else {
@@ -2035,6 +1701,85 @@
     document.addEventListener('keydown',   handleKeyDown);
   }
 
+  /** Target dates where this person already has the same project and scope. */
+  function findDuplicateDates(segment, delta, targetRid, ignoreIds) {
+    return segment.map(function (b) {
+      var date = addDaysYmd(b.date, delta);
+      var taken = _allBookings.some(function (other) {
+        return other.resource_id === targetRid && other.date === date &&
+          other.project_id === b.project_id &&
+          (other.project_scope_id || null) === (b.project_scope_id || null) &&
+          ignoreIds.indexOf(other.id) < 0;
+      });
+      return taken ? date : null;
+    }).filter(Boolean);
+  }
+
+  /**
+   * Move a bar by `delta` days and/or to another person: show it at once, save, and
+   * offer undo. Dragging and "Move to…" both end here. Returns false if it can't go there.
+   */
+  function moveBookings(segment, delta, targetRid) {
+    var moveIds = segment.map(function (b) { return b.id; });
+    var duplicates = findDuplicateDates(segment, delta, targetRid, moveIds);
+    if (duplicates.length) {
+      toast(t('schedule.move_conflict') + ': ' + duplicates.slice(0, 3).join(', '), 'error');
+      return false;
+    }
+    var origRid = segment[0].resource_id;
+    var isReassign = targetRid !== origRid;
+    var affectedRids = isReassign ? [origRid, targetRid] : [origRid];
+    var origDates = Object.create(null);
+    segment.forEach(function (b) { origDates[b.id] = b.date; });
+
+    function placeLocally(byDays, rid, highlight) {
+      _allBookings.forEach(function (b) {
+        if (!origDates[b.id]) return;
+        b.date = addDaysYmd(origDates[b.id], byDays);
+        b.resource_id = rid;
+      });
+      renderScheduleRowsOptimistic(affectedRids, highlight ? { highlightIds: moveIds } : null);
+    }
+    /** After changing weeks the moved bookings may not be loaded here: fetch them. */
+    function settle() {
+      invalidateScheduleApiCaches();
+      if (!moveIds.every(function (id) { return _bookingById[id]; })) reloadAfterMutation(affectedRids);
+    }
+
+    placeLocally(delta, targetRid, true);
+    var body = { ids: moveIds, day_delta: delta };
+    if (isReassign) body.target_resource_id = targetRid;
+    (window.apiBookingWithConflictConfirm || api)('/api/bookings/shift', { method: 'POST', body: body })
+      .then(function () {
+        settle();
+        var targetName = getResourceName(targetRid);
+        var label = isReassign && targetName
+          ? t('schedule.reassigned_to', { name: targetName })
+          : t('schedule.moved_days', { days: Math.abs(delta) });
+        pushScheduleUndo(label, async function () {
+          var expected = {};
+          moveIds.forEach(function (id) {
+            expected[id] = { date: addDaysYmd(origDates[id], delta), resource_id: targetRid };
+          });
+          var undoBody = { ids: moveIds, day_delta: -delta, force: true, expected: expected };
+          if (isReassign) undoBody.target_resource_id = origRid;
+          placeLocally(0, origRid, true);
+          try {
+            await api('/api/bookings/shift', { method: 'POST', body: undoBody });
+            settle();
+          } catch (err) {
+            placeLocally(delta, targetRid);
+            throw err;
+          }
+        });
+      })
+      .catch(function (err) {
+        placeLocally(0, origRid);
+        toast(t('schedule.move_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+      });
+    return true;
+  }
+
   /* --------------------------------------------------
      Move / Reassign / Alt-Copy booking (drag across dates & people)
      -------------------------------------------------- */
@@ -2163,17 +1908,7 @@
 
       var targetDates = groupSegment.map(function (b) { return addDaysYmd(b.date, delta); });
       var excludeMap = copyMode ? null : movingIds;
-      var segScopeId = booking.project_scope_id != null ? booking.project_scope_id : null;
-      var hasDup = targetDates.some(function (nd) {
-        return _allBookings.some(function (other) {
-          var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
-          return other.resource_id === targetRid &&
-                 other.project_id === booking.project_id &&
-                 otherScopeId === segScopeId &&
-                 other.date === nd &&
-                 (!excludeMap || !excludeMap[other.id]);
-        });
-      });
+      var hasDup = findDuplicateDates(groupSegment, delta, targetRid, copyMode ? [] : groupSegment.map(function (b) { return b.id; })).length > 0;
 
       var risk = analyzeDatesRisk(targetRid, targetDates, booking.hours, excludeMap);
       var tone = copyMode ? 'create' : 'move';
@@ -2294,32 +2029,12 @@
         return;
       }
 
-      var excludeMap = copyMode ? null : movingIds;
-      var conflictDates = [];
-      groupSegment.forEach(function (b) {
-        var oldIdx = dates.indexOf(b.date);
-        var newIdx = oldIdx + appliedDelta;
-        if (newIdx >= 0 && newIdx < dates.length) {
-          var newDate = dates[newIdx];
-          var bScopeId = b.project_scope_id != null ? b.project_scope_id : null;
-          var hasConflict = _allBookings.some(function (other) {
-            var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
-            return other.resource_id === targetRid &&
-                   other.project_id === b.project_id &&
-                   otherScopeId === bScopeId &&
-                   other.date === newDate &&
-                   (!excludeMap || !excludeMap[other.id]);
-          });
-          if (hasConflict) conflictDates.push(newDate);
-        }
-      });
-
-      if (conflictDates.length > 0) {
-        toast(t('schedule.move_conflict') + ': ' + conflictDates.slice(0, 3).join(', '), 'error');
-        return;
-      }
-
       if (copyMode) {
+        var copyDuplicates = findDuplicateDates(groupSegment, appliedDelta, targetRid, []);
+        if (copyDuplicates.length) {
+          toast(t('schedule.move_conflict') + ': ' + copyDuplicates.slice(0, 3).join(', '), 'error');
+          return;
+        }
         // ── Alt+Drag Duplicate: create clones on (targetRid, shifted dates) ──
         var copyStart = addDaysYmd(groupSegment[0].date, appliedDelta);
         var copyEnd = addDaysYmd(groupSegment[groupSegment.length - 1].date, appliedDelta);
@@ -2359,80 +2074,7 @@
         return;
       }
 
-      // ── Move / Reassign ──
-      var moveIds = groupSegment.map(function (b) { return b.id; });
-      var affectedRids = isReassign ? [origRid, targetRid] : [origRid];
-      var origSnapshots = Object.create(null);
-      groupSegment.forEach(function (b) {
-        origSnapshots[b.id] = { date: b.date, resource_id: b.resource_id };
-      });
-
-      function applyLocalMove(delta, toRid) {
-        _allBookings.forEach(function (b) {
-          if (movingIds[b.id]) {
-            if (delta !== 0) b.date = addDaysYmd(b.date, delta);
-            b.resource_id = toRid;
-          }
-        });
-      }
-
-      function rollbackLocalMove() {
-        _allBookings.forEach(function (b) {
-          if (origSnapshots[b.id]) {
-            b.date = origSnapshots[b.id].date;
-            b.resource_id = origSnapshots[b.id].resource_id;
-          }
-        });
-      }
-
-      applyLocalMove(appliedDelta, targetRid);
-      renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
-
-      var shiftBody = { ids: moveIds, day_delta: appliedDelta };
-      if (isReassign) shiftBody.target_resource_id = targetRid;
-
-      (window.apiBookingWithConflictConfirm || api)('/api/bookings/shift', {
-        method: 'POST',
-        body: shiftBody
-      })
-        .then(function () {
-          invalidateScheduleApiCaches();
-          var targetName = getResourceName(targetRid);
-          var label = isReassign && targetName
-            ? t('schedule.reassigned_to', { name: targetName })
-            : t('schedule.moved_days', { days: Math.abs(appliedDelta) });
-          pushScheduleUndo(label, async function () {
-            applyLocalMove(-appliedDelta, origRid);
-            renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
-            var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true };
-            if (isReassign) undoBody.target_resource_id = origRid;
-            try {
-              await api('/api/bookings/shift', { method: 'POST', body: undoBody });
-              invalidateScheduleApiCaches();
-            } catch (err) {
-              applyLocalMove(appliedDelta, targetRid);
-              renderScheduleRowsOptimistic(affectedRids);
-              throw err;
-            }
-          }, {
-            remapIds: function (idMap) {
-              for (var i = 0; i < moveIds.length; i++) {
-                var oldId = moveIds[i];
-                if (idMap[oldId] != null) {
-                  var newId = idMap[oldId];
-                  moveIds[i] = newId;
-                  delete movingIds[oldId];
-                  movingIds[newId] = true;
-                }
-              }
-            }
-          });
-        })
-        .catch(function (err) {
-          rollbackLocalMove();
-          renderScheduleRowsOptimistic(affectedRids);
-          toast(t('schedule.move_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
-        });
+      moveBookings(groupSegment, appliedDelta, targetRid);
     }
 
     // 6. Cleanup
@@ -2639,29 +2281,20 @@
   /* --------------------------------------------------
      MONTH VIEW — ResourceGuru-style multi-week grid
      -------------------------------------------------- */
-  var DAY_SHORT = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-  var MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 
 
   /* schedule/04-month.js — part of schedule module (bundled into schedule.js) */
-  function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
+  function buildMonthView(days, teams, bMap, lMap, hMap) {
     var totalDays = days.length;
 
-    /* --- Column widths (must use inline style on <col> AND explicit
-       table width; otherwise long booking content can stretch a body
-       cell wider than the corresponding header cell, breaking alignment
-       even with table-layout: fixed). --- */
-    var RES_COL_W = 220;
+    /* Both tables get the same explicit column and table widths, or long content could
+       stretch a body cell past its header even with table-layout: fixed. The name
+       column's width is a CSS variable because it is narrower on phones. */
     var DAY_COL_W = 60;
-    var totalTableW = RES_COL_W + totalDays * DAY_COL_W;
-
-    /* --- Build column group (ensures both tables share exact widths) --- */
-    var colgroupHTML = '<colgroup>';
-    colgroupHTML += '<col class="m-res-col" style="width:' + RES_COL_W + 'px">';
-    for (var ci = 0; ci < totalDays; ci++) colgroupHTML += '<col class="m-day-col" style="width:' + DAY_COL_W + 'px">';
-    colgroupHTML += '</colgroup>';
+    var tblStyle = ' style="width:calc(var(--name-col) + ' + (totalDays * DAY_COL_W) + 'px);table-layout:fixed"';
+    var colgroupHTML = '<colgroup><col class="m-res-col">' +
+      ('<col class="m-day-col" style="width:' + DAY_COL_W + 'px">').repeat(totalDays) + '</colgroup>';
 
     /* --- Build header row HTML (shared by header table) --- */
     var headerRowHTML = '<tr class="m-day-row">';
@@ -2675,11 +2308,6 @@
       var holiday = hMap[dateStr];
       if (holiday && holiday.type === 'holiday') cls.push('m-holiday');
       if (holiday && holiday.type === 'workday') cls.push('m-makeup');
-      var weekLabel = '';
-      if (idx % 7 === 0) {
-        var weekNum = getWeekNumber(d);
-        weekLabel = '<span class="m-week-label">W' + weekNum + '</span>';
-      }
       var holidayDot = '';
       if (holiday) {
         if (holiday.type === 'holiday') {
@@ -2688,50 +2316,29 @@
           holidayDot = '<span class="m-makeup-dot" title="' + holiday.name + '"></span>';
         }
       }
-      /* Show month label inline when month changes */
-      var monthLabel = '';
-      var m = d.getMonth();
-      if (m !== prevMonth) {
-        monthLabel = '<span class="m-month-inline">' + MONTH_NAMES[m] + '</span>';
-        prevMonth = m;
+      /* Own line above the weekday: the month when it changes, the week number on Mondays */
+      var meta = '';
+      if (d.getMonth() !== prevMonth) {
+        meta += '<span class="m-month-label">' + shortMonth(d) + '</span>';
+        prevMonth = d.getMonth();
       }
-      var dayNum = '<span class="m-day-num">' + d.getDate() + '</span>';
-      headerRowHTML += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '" style="position:relative">' +
-        weekLabel +
-        '<span class="m-day-name">' + DAY_SHORT[d.getDay()] + '</span>' +
-        monthLabel + dayNum + holidayDot + '</th>';
+      if (idx % 7 === 0) {
+        meta += '<span class="m-week-label">' + t('schedule.week_short', { week: getWeekNumber(d) }) + '</span>';
+      }
+      headerRowHTML += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '">' +
+        '<span class="m-day-meta">' + meta + '</span>' +
+        '<span class="m-day-name">' + shortDay(d) + '</span>' +
+        '<span class="m-day-num">' + d.getDate() + '</span>' + holidayDot + '</th>';
     });
     headerRowHTML += '</tr>';
 
     /* --- Build body rows --- */
-    var bodyHTML = '';
-    Object.keys(teams).forEach(function (teamName) {
-      var members = teams[teamName];
-      var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-      var avgPct = 0;
-      if (utilById && members.length) {
-        var sumPct = 0;
-        members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
-        avgPct = Math.round(sumPct / members.length);
-      }
-      /* Team divider */
-      bodyHTML += '<tr class="m-team-row is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td class="m-res-cell m-team-label">' +
-        '<div class="team-header-inner">' +
-          '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-          '<span class="team-label">' + esc(teamName) + '</span>' +
-          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
-        '</div></td>';
-      for (var di = 0; di < totalDays; di++) bodyHTML += '<td></td>';
-      bodyHTML += '</tr>';
-      if (!collapsed) {
-        members.forEach(function (r) {
-          bodyHTML += buildMonthResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
-        });
-      }
-    });
+    var bodyHTML = Object.keys(teams).map(function (teamName) {
+      return buildTeamRowHTML(teamName, 'm-team-row', 'm-res-cell m-team-label', totalDays) +
+        teams[teamName].map(function (r) { return buildMonthResourceRow(r, days, bMap, lMap, _utilById[r.id]); }).join('');
+    }).join('');
 
     /* --- Two-table layout: sticky header + scrollable body --- */
-    var tblStyle = ' style="width:' + totalTableW + 'px;table-layout:fixed"';
     var html = '<div class="month-scroll">';
     /* Sticky header table */
     html += '<div class="month-header-sticky">';
@@ -2740,27 +2347,11 @@
     html += '<thead>' + headerRowHTML + '</thead>';
     html += '</table></div>';
     /* Body table */
-    html += '<table class="month-table month-table-body"' + tblStyle + '>';
+    html += '<table class="month-table month-table-body" role="grid" aria-label="' + escAttr(t('schedule.title')) + '"' + tblStyle + '>';
     html += colgroupHTML;
     html += '<tbody>' + bodyHTML + '</tbody>';
     html += '</table></div>';
     return html;
-  }
-
-  function buildMonthSpans(days) {
-    var spans = [];
-    var curMonth = -1, curYear = -1, curSpan = 0;
-    days.forEach(function (d) {
-      var m = d.getMonth(), y = d.getFullYear();
-      if (m === curMonth && y === curYear) {
-        curSpan++;
-      } else {
-        if (curSpan > 0) spans.push({ month: curMonth, year: curYear, span: curSpan });
-        curMonth = m; curYear = y; curSpan = 1;
-      }
-    });
-    if (curSpan > 0) spans.push({ month: curMonth, year: curYear, span: curSpan });
-    return spans;
   }
 
   function getWeekNumber(d) {
@@ -2776,8 +2367,8 @@
       ? '<img class="m-res-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
       : '<div class="m-res-avatar" style="background:' + (r.color || '#3B7DDD') + '">' + initial + '</div>';
 
-    var html = '<tr>';
-    html += '<td class="m-res-cell"><div class="m-res-inner">' +
+    var html = '<tr data-rid="' + r.id + '">';
+    html += '<td class="m-res-cell" role="rowheader"><div class="m-res-inner">' +
       avatarHtml +
       '<div class="m-res-info"><div class="m-res-name">' + esc(r.name) + '</div>' +
       '<div class="m-res-role">' + esc(r.role || '') + '</div>' +
@@ -2785,20 +2376,14 @@
       '</div>' +
     '</div></td>';
 
-    // Detect spans for continuous bar rendering
-    var spanInfo = detectSpans(r.id, days, bMap);
+    var layout = layoutResourceBars(r.id, days, bMap, lMap);
     var canBookRow = typeof canBookForResource === 'function' ? canBookForResource(r.id) : true;
     var maxH = r.hours_per_day || 8;
 
     days.forEach(function (d) {
       var dateStr = fmt(d);
       var key = r.id + '_' + dateStr;
-      var dayBookings = (bMap[key] || []).slice().sort(function (a, b) {
-        // sortIdx = stable lane across the whole resource row (no mid-week crossing)
-        var idxA = (spanInfo[a.id] && spanInfo[a.id].sortIdx !== undefined) ? spanInfo[a.id].sortIdx : 999;
-        var idxB = (spanInfo[b.id] && spanInfo[b.id].sortIdx !== undefined) ? spanInfo[b.id].sortIdx : 999;
-        return idxA - idxB;
-      });
+      var dayBookings = bMap[key] || [];
       var dayLeave = lMap[key];
       var weekend = isWeekend(d);
 
@@ -2825,45 +2410,25 @@
       }
 
       /* Booking blocks */
-      dayBookings.forEach(function (b) {
+      html += buildLanesHTML(dayBookings, layout, !!dayLeave, function (b, bar) {
         var projColor = b.project_color || '#6366F1';
-        var bgColor = projColor + '30';
-        var syncCls = (b._optimistic || b.id < 0) ? ' booking-syncing' : '';
-
-        var si = spanInfo[b.id];
-        var spanCls = si && si.cls ? ' ' + si.cls : '';
-        var showText = si ? si.showText : true;
-        var hasBorderLeft = !si || si.cls === 'span-s' || !si.cls;
-        var borderStyle = hasBorderLeft ? 'border-left:2px solid ' + projColor + ';' : '';
-
-        html += '<div class="m-booking' + spanCls + syncCls + '" data-booking-id="' + b.id + '"' +
+        var isStart = !bar.cls || bar.cls === 'span-s';
+        var cls = 'm-booking' + (bar.cls ? ' ' + bar.cls : '') + (bar.labelDays ? ' has-label' : '') +
+          ((b._optimistic || b.id < 0) ? ' booking-syncing' : '');
+        return '<div class="' + cls + '" data-booking-id="' + b.id + '"' +
           ' data-project-id="' + b.project_id + '"' +
           ' data-resource-id="' + b.resource_id + '"' +
           ' data-date="' + b.date + '"' +
-          ' style="background:' + bgColor + ';' + borderStyle + '">';
-
-        if (hasBorderLeft) {
-          html += '<div class="resize-handle-left"></div>';
-        }
-        if (showText) {
-          var displayName = b.client_name || b.project_name;
-          var displayProj = displayName + (b.scope_name ? ' - ' + b.scope_name : '');
-          html += '<span class="m-booking-hours">' + b.hours + 'h</span> ' +
-            '<span class="booking-project">' + esc(truncate(displayProj, 18)) + '</span>';
-        }
-        if (!si || si.cls === 'span-e' || !si.cls) {
-          html += '<div class="resize-handle"></div>';
-        }
-        if (si && (si.cls === 'span-s' || si.cls === 'span-m')) {
-          html += '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>';
-        }
-        html += '</div>';
+          ' style="background:' + projColor + '30;' + (isStart ? 'border-left:2px solid ' + projColor + ';' : '') + '">' +
+          buildBarLabelHTML(b, bar) + buildBarHandlesHTML(b, bar) +
+        '</div>';
       });
 
-      /* Utilization bar */
-      if (totalH > 0 && !weekend) {
+      /* Daily load bar — red is reserved for more hours than the person has */
+      var overbooked = totalH > maxH;
+      if (totalH > 0 && (overbooked || isScheduleWorkday(d))) {
         var pct = Math.min(Math.round((totalH / maxH) * 100), 100);
-        var barCls = pct >= 100 ? 'red' : (pct >= 75 ? 'yellow' : 'green');
+        var barCls = overbooked ? 'red' : (pct >= 75 ? 'yellow' : 'green');
         html += '<div class="m-util-bar"><div class="m-util-fill ' + barCls + '" style="width:' + pct + '%"></div></div>';
       }
 
@@ -3145,7 +2710,7 @@
       // Ignore when typing in form fields or when a modal is open
       var tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
-      if (isModalOpen()) return;
+      if (isModalOpen() || bookingContextMenu.isOpen()) return;
       // Cmd/Ctrl + Z: Undo last schedule action
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
         if (typeof undoLastScheduleAction === 'function' && undoLastScheduleAction()) {
@@ -3414,126 +2979,6 @@
     /* Update total on input change */
     updateBookingTotal();
   }
-
-  /* --------------------------------------------------
-     Batch edit modal for continuous span bookings
-     -------------------------------------------------- */
-  async function showBatchEditModal(bookingIds) {
-    var groupBookings = _allBookings.filter(function (b) {
-      return bookingIds.indexOf(b.id) >= 0;
-    }).sort(function (a, b) { return a.date.localeCompare(b.date); });
-    if (groupBookings.length === 0) return;
-
-    var first = groupBookings[0];
-    var last = groupBookings[groupBookings.length - 1];
-    var resource = (state.resources || []).find(function (r) { return r.id === first.resource_id; });
-    var resName = resource ? resource.name : '';
-
-    var body =
-      '<div class="bk-batch-info">' +
-        '<div class="bk-batch-row"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="7" r="3" stroke="currentColor" stroke-width="1.5"/><path d="M3 18c0-3.3 2.7-6 7-6s7 2.7 7 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-          '<div class="bk-batch-label">' + t('schedule.resource') + '</div><div class="bk-batch-value">' + esc(resName) + '</div></div>' +
-        '<div class="bk-batch-row"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><rect x="2" y="3" width="16" height="14" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M2 7h16M6 1v4M14 1v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-          '<div class="bk-batch-label">' + t('schedule.date_range') + '</div><div class="bk-batch-value">' + first.date + ' ~ ' + last.date + '</div>' +
-          '<span class="bk-batch-days">(' + groupBookings.length + ' ' + t('schedule.days') + ')</span></div>' +
-        '<div class="bk-batch-row"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><path d="M4 4h12M4 8h12M4 12h8M4 16h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-          '<div class="bk-batch-label">' + t('schedule.project') + '</div><div class="bk-batch-value">' + esc(first.project_name || '') + '</div></div>' +
-      '</div>' +
-      '<div class="bk-separator"></div>' +
-      '<div class="bk-field"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M10 7v3l2 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-        '<div class="bk-field-body"><div class="bk-field-label">' + t('schedule.hours_per_day') + '</div>' +
-          '<div class="bk-time-inputs">' +
-            '<input type="number" id="batch-hours" class="text-input form-control" value="' + first.hours + '" min="0.5" max="24" step="0.5" style="width:100px;text-align:center">' +
-          '</div></div></div>' +
-      '<div class="bk-field" style="margin-top:12px">' +
-        '<label class="bk-toggle"><input type="checkbox" id="batch-tentative"' + (first.is_tentative ? ' checked' : '') + '><span class="bk-toggle-track"></span><span class="bk-toggle-label">' + t('schedule.tentative') + '</span></label>' +
-      '</div>' +
-      '<div class="bk-separator"></div>' +
-      '<div class="bk-field"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><path d="M4 4h12M4 8h12M4 12h8M4 16h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-        '<div class="bk-field-body"><div class="bk-field-label">' + t('common.notes') + '</div>' +
-          '<textarea id="batch-notes" class="text-input form-control" rows="2" style="resize:vertical" placeholder="' + t('schedule.optional_notes') + '">' + esc(first.notes || '') + '</textarea>' +
-        '</div></div>' +
-      buildCreatedByField(first.created_by_name, first.created_at, first.created_by_avatar) +
-      '<div class="bk-batch-preview" id="batch-preview">' +
-        '<div class="bk-batch-preview-title">' + t('schedule.preview_changes') + '</div>' +
-        '<div class="bk-batch-preview-list">' + groupBookings.map(function (b) {
-          return '<div class="bk-batch-preview-item">' +
-            '<span class="bk-batch-date">' + b.date.slice(5) + '</span>' +
-            '<span class="bk-batch-old">' + b.hours + 'h</span>' +
-            '<span class="bk-batch-arrow">→</span>' +
-            '<span class="bk-batch-new" id="preview-' + b.id + '">' + first.hours + 'h</span>' +
-            '</div>';
-        }).join('') + '</div></div>';
-
-    var footer =
-      '<button class="btn btn-danger bk-footer-left" onclick="window.deleteBatchBooking([' + bookingIds.join(',') + '])">' + t('schedule.delete_all') + '</button>' +
-      '<button class="btn btn-outline" onclick="closeModal()">' + t('common.cancel') + '</button>' +
-      '<button class="btn btn-primary" onclick="window.saveBatchBooking([' + bookingIds.join(',') + '])">' + t('schedule.save_all') + '</button>';
-
-    showModal(t('schedule.batch_edit') + ' (' + groupBookings.length + ' ' + t('schedule.days') + ')', body, footer);
-    document.getElementById('modal').classList.add('bk-modal');
-
-    // Live preview: update hours in preview when input changes
-    var hoursInput = document.getElementById('batch-hours');
-    function updatePreview() {
-      var total = parseFloat(hoursInput.value) || 0;
-      groupBookings.forEach(function (b) {
-        var el = document.getElementById('preview-' + b.id);
-        if (el) el.textContent = total + 'h';
-      });
-    }
-    hoursInput.addEventListener('input', updatePreview);
-  }
-
-  /* ---- Batch save ---- */
-  window.saveBatchBooking = async function (bookingIds) {
-    var totalH = parseFloat(document.getElementById('batch-hours').value) || 0;
-    var tentative = document.getElementById('batch-tentative').checked;
-    var notes = document.getElementById('batch-notes').value;
-
-    if (totalH <= 0) { toast(t('schedule.invalid_hours'), 'error'); return; }
-
-    try {
-      var promises = bookingIds.map(function (id) {
-        var b = _allBookings.find(function (x) { return x.id === id; });
-        if (!b) return Promise.resolve();
-        return api('/api/bookings/' + id, {
-          method: 'PUT',
-          body: {
-            resource_id: b.resource_id,
-            project_id: b.project_id,
-            date: b.date,
-            hours: totalH,
-            is_tentative: tentative,
-            notes: notes
-          }
-        });
-      });
-      await Promise.all(promises.filter(Boolean));
-      var brSample = _allBookings.find(function (x) { return bookingIds.indexOf(x.id) >= 0; });
-      document.getElementById('modal').classList.remove('bk-modal');
-      closeModal();
-      toast(t('schedule.batch_updated'), 'success');
-      reloadAfterMutation(brSample ? brSample.resource_id : null);
-    } catch (err) {
-      toast(err.message || t('common.update_failed'), 'error');
-    }
-  };
-
-  /* ---- Batch delete ---- */
-  window.deleteBatchBooking = async function (bookingIds) {
-    if (!confirm(t('schedule.confirm_delete_batch'))) return;
-    try {
-      var sample = _allBookings.find(function (b) { return bookingIds.indexOf(b.id) >= 0; });
-      await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: bookingIds } });
-      document.getElementById('modal').classList.remove('bk-modal');
-      closeModal();
-      toast(t('schedule.batch_deleted'), 'success');
-      reloadAfterMutation(sample ? sample.resource_id : null);
-    } catch (err) {
-      toast(err.message || t('common.delete_failed'), 'error');
-    }
-  };
 
   /* ---- Modal tabs HTML ---- */
   function buildModalTabs(bookingId) {
@@ -4499,6 +3944,42 @@
 
 
   /* schedule/06-actions.js — part of schedule module (bundled into schedule.js) */
+  function resourceIdsOfBookings(ids) {
+    return _allBookings
+      .filter(function (b) { return ids.indexOf(b.id) >= 0; })
+      .map(function (b) { return b.resource_id; });
+  }
+
+  /**
+   * Save an edit that moves a booking to other dates or stretches it over a range.
+   * One request: the server changes everything or nothing. When some of the dates
+   * are leave, ask before skipping them. Resolves false if the user cancels.
+   */
+  function confirmSkipLeave(dates) {
+    return window.confirmDialog({
+      title: t('schedule.skip_leave_title'),
+      body: t('schedule.skip_leave_body', { dates: dates.slice(0, 5).join(', ') + (dates.length > 5 ? ' …' : '') }),
+      confirmLabel: t('schedule.skip_leave_ok')
+    });
+  }
+
+  async function saveBookingRange(id, body) {
+    var url = '/api/bookings/' + id + '/range';
+    var result;
+    try {
+      result = await api(url, { method: 'PUT', body: body });
+    } catch (err) {
+      if (err.code !== 'booking_conflict') throw err;
+      var leaveDates = ((err.body && err.body.conflicts) || []).map(function (c) { return c.date; });
+      if (!(await confirmSkipLeave(leaveDates))) return false;
+      result = await api(url, { method: 'PUT', body: Object.assign({}, body, { skip_leave: true }) });
+    }
+    window.toastBookingOverload(result);
+    var already = (result.skipped && result.skipped.duplicate) || [];
+    if (already.length) toast(t('schedule.dates_already_booked', { dates: already.map(shortYmd).join(', ') }), 'info');
+    return true;
+  }
+
   window.saveBooking = async function (id) {
     var totalH = parseFloat(document.getElementById('bk-hours').value) || 0;
 
@@ -4523,138 +4004,58 @@
       if (hoursRounded <= 0) { toast(t('schedule.invalid_hours'), 'error'); return; }
       try {
         var spanIds = _editSpanContext.ids;
-        var promises = spanIds.map(function (bid) {
-          var b = _allBookings.find(function (x) { return x.id === bid; });
-          if (!b) return Promise.resolve();
-          return (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, {
-            method: 'PUT',
-            body: {
+        var batchRids = resourceIds.concat(resourceIdsOfBookings(spanIds));
+        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/batch-update', {
+          method: 'POST',
+          body: {
+            ids: spanIds,
+            changes: {
               resource_id: resourceIds[0],
               project_id: projectId,
               project_scope_id: projectScopeId,
-              date: b.date,
               hours: hoursRounded,
               is_tentative: isTentative,
               notes: notesVal
             }
-          });
+          }
         });
-        await Promise.all(promises.filter(Boolean));
-        var batchRid = resourceIds[0];
         _editSpanContext = null;
         document.getElementById('modal').classList.remove('bk-modal');
         closeModal();
         toast(t('schedule.batch_updated'), 'success');
-        reloadAfterMutation(batchRid);
+        reloadAfterMutation(batchRids);
       } catch (err) {
         toast(err.message || t('common.update_failed'), 'error');
       }
       return;
     }
 
+    var affectedRids = resourceIds.slice();
     try {
       if (id) {
-        /* editing existing booking — check if date range changed */
         var startDateVal = document.getElementById('bk-date-start').value;
         var endDateVal   = document.getElementById('bk-date-end').value || startDateVal;
-        var origBooking  = _allBookings.find(function (b) { return b.id === id; });
-        var origDate     = origBooking ? origBooking.date : startDateVal;
+        if (!window.validateFields([
+          { id: 'bk-date-end', valid: startDateVal && endDateVal >= startDateVal, message: t('schedule.end_before_start') }
+        ])) return;
+        // The person may have changed too, so refresh both rows afterwards
+        affectedRids = affectedRids.concat(resourceIdsOfBookings([id]));
 
-        // origBooking is always a single-day record (no end_date column in DB).
-        // dateChanged if the user moved start OR expanded to a multi-day range.
-        var dateChanged = startDateVal !== origDate || endDateVal !== origDate;
-
-        if (!dateChanged) {
-          /* simple update — just update this booking */
-          var data = {
-            resource_id: resourceIds[0],
-            project_id: projectId,
-            project_scope_id: projectScopeId,
-            date: startDateVal,
-            hours: hoursRounded,
-            is_tentative: isTentative,
-            notes: notesVal
-          };
+        var origBooking = _allBookings.find(function (b) { return b.id === id; });
+        var origDate    = origBooking ? origBooking.date : startDateVal;
+        var data = {
+          resource_id: resourceIds[0],
+          project_id: projectId,
+          project_scope_id: projectScopeId,
+          date: startDateVal,
+          hours: hoursRounded,
+          is_tentative: isTentative,
+          notes: notesVal
+        };
+        if (startDateVal === origDate && endDateVal === origDate) {
           await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + id, { method: 'PUT', body: data });
-        } else {
-          /* date range changed — delete old and create new range */
-          await api('/api/bookings/' + id, { method: 'DELETE' });
-
-          /* --- Leave conflict check (same as new booking) --- */
-          var lMap = {};
-          if (window._allLeave) {
-            window._allLeave.forEach(function (l) {
-              var k = l.resource_id + '_' + l.date;
-              lMap[k] = true;
-            });
-          }
-
-          var rangeDates = [];
-          var dCursor = new Date(startDateVal);
-          var dEnd    = new Date(endDateVal);
-          while (dCursor <= dEnd) {
-            rangeDates.push(dCursor.toISOString().split('T')[0]);
-            dCursor.setDate(dCursor.getDate() + 1);
-          }
-
-          // Filter out leave dates AND existing booking dates
-          var existingBookingMap = {};
-          _allBookings.forEach(function (b) {
-            if (b.resource_id === resourceIds[0] && b.project_id === projectId) {
-              existingBookingMap[b.date] = true;
-            }
-          });
-
-          var validDates = rangeDates.filter(function (d) {
-            return !lMap[resourceIds[0] + '_' + d] && !existingBookingMap[d];
-          });
-
-          if (validDates.length === 0) {
-            toast(t('schedule.all_dates_have_leave'), 'error');
-            reloadAfterMutation();
-            return;
-          }
-
-          // Warn if some dates were skipped due to existing bookings
-          var skippedDates = rangeDates.filter(function (d) {
-            return !lMap[resourceIds[0] + '_' + d] && existingBookingMap[d];
-          });
-          if (skippedDates.length > 0) {
-            console.log('Skipped ' + skippedDates.length + ' dates with existing bookings:', skippedDates);
-          }
-
-          /* Group into contiguous segments */
-          var segments = [];
-          var seg = [validDates[0]];
-          for (var vi = 1; vi < validDates.length; vi++) {
-            var prev = new Date(validDates[vi - 1]);
-            var curr = new Date(validDates[vi]);
-            var diff = (curr - prev) / 86400000;
-            if (diff === 1) {
-              seg.push(validDates[vi]);
-            } else {
-              segments.push(seg);
-              seg = [validDates[vi]];
-            }
-          }
-          segments.push(seg);
-
-          var createPromises = segments.map(function (s) {
-            return (window.apiBookingWithConflictConfirm || api)('/api/bookings', {
-              method: 'POST',
-              body: {
-                resource_id: resourceIds[0],
-                project_id: projectId,
-                project_scope_id: projectScopeId,
-                date: s[0],
-                end_date: s[s.length - 1],
-                hours: Math.round(totalH * 10) / 10,
-                is_tentative: document.getElementById('bk-tentative').checked,
-                notes: document.getElementById('bk-notes').value
-              }
-            });
-          });
-          await Promise.all(createPromises);
+        } else if (!(await saveBookingRange(id, Object.assign(data, { end_date: endDateVal })))) {
+          return; // cancelled: nothing changed, keep the dialog open
         }
       } else {
         /* Create — supports continuous range OR multi-pick (non-contiguous) dates */
@@ -4686,13 +4087,7 @@
         if (conflictInfo.length > 0) {
           var conflictDates = {};
           conflictInfo.forEach(function (c) { conflictDates[c.date] = true; });
-          var dateList = Object.keys(conflictDates).sort().slice(0, 5).join(', ');
-          if (Object.keys(conflictDates).length > 5) dateList += ' ...';
-          var skipConfirmed = window.confirm(
-            t('schedule.dates_have_leave') + dateList + '\n\n' +
-            t('schedule.skip_holidays_confirm')
-          );
-          if (!skipConfirmed) return;
+          if (!(await confirmSkipLeave(Object.keys(conflictDates).sort()))) return;
           skipLeave = true;
         }
 
@@ -4738,7 +4133,7 @@
       document.getElementById('modal').classList.remove('bk-modal');
       closeModal();
       toast(id ? t('schedule.booking_updated') : t('schedule.booking_created'), 'success');
-      reloadAfterMutation(resourceIds);
+      reloadAfterMutation(affectedRids);
     } catch (err) {
       toast(err.message || t('schedule.update_failed'), 'error');
     }
@@ -4803,7 +4198,11 @@
       return;
     }
 
-    var confirmed = window.confirm(t('schedule.book_holidays_confirm_prompt', { start: startDate, end: endDate }));
+    var confirmed = await window.confirmDialog({
+      title: t('schedule.book_holidays_confirm_title'),
+      body: t('schedule.book_holidays_confirm_prompt', { start: startDate, end: endDate }),
+      confirmLabel: t('schedule.book_holidays_confirm_ok')
+    });
     if (!confirmed) return;
 
     try {
@@ -4865,46 +4264,8 @@
       return;
     }
 
-    // Prefer shared span finder (same rules as render / drag)
-    var spanBookings = typeof findBookingSpanSegment === 'function'
-      ? findBookingSpanSegment(booking)
-      : null;
-
-    if (!spanBookings || spanBookings.length < 2) {
-      // Fallback walk (legacy) if segment finder unavailable
-      var resourceId = booking.resource_id;
-      var targetHours = parseFloat(booking.hours);
-      var targetTentative = !!booking.is_tentative;
-      var targetProject = booking.project_id;
-      var matchFn = function (b) {
-        return b.resource_id === resourceId &&
-               b.project_id === targetProject &&
-               parseFloat(b.hours) === targetHours &&
-               !!b.is_tentative === targetTentative;
-      };
-      var spanStart = new Date(booking.date);
-      while (true) {
-        var prevD = new Date(spanStart);
-        prevD.setDate(prevD.getDate() - 1);
-        var prevStr = fmt(prevD);
-        var prevBk = _allBookings.find(function (b) { return b.date === prevStr && matchFn(b); });
-        if (!prevBk) break;
-        if (prevBk.split_after === 1 || prevBk.split_after === true) break;
-        spanStart = prevD;
-      }
-      spanBookings = [];
-      var cur = new Date(spanStart);
-      while (true) {
-        var curStr = fmt(cur);
-        var curBk = _allBookings.find(function (b) { return b.date === curStr && matchFn(b); });
-        if (!curBk) break;
-        spanBookings.push(curBk);
-        if (curBk.split_after === 1 || curBk.split_after === true) break;
-        cur.setDate(cur.getDate() + 1);
-      }
-    }
-
-    if (!spanBookings || spanBookings.length < 2) {
+    var spanBookings = findBookingSpanSegment(booking);
+    if (spanBookings.length < 2) {
       toast(t('schedule.cannot_split'), 'info');
       return;
     }
@@ -4942,17 +4303,13 @@
         try {
           await api('/api/bookings/' + clickedId, {
             method: 'PUT',
-            body: { split_after: prevSplitVal }
+            body: { split_after: prevSplitVal, expected: { split_after: 1 } }
           });
           invalidateScheduleApiCaches();
         } catch (err) {
           if (cur) cur.split_after = 1;
           renderScheduleRowsOptimistic(splitRid);
           throw err;
-        }
-      }, {
-        remapIds: function (idMap) {
-          if (idMap[clickedId] != null) clickedId = idMap[clickedId];
         }
       });
     }).catch(function (err) {
@@ -4963,39 +4320,12 @@
     });
   };
 
-  /* Update split handles after re-split based on new span structures */
-  function updateSplitHandlesAfterReSplit(leftIds, rightIds) {
-    // Helper to update handles for a group
-    function updateGroupHandles(ids) {
-      ids.forEach(function (id, i) {
-        var block = document.querySelector('.booking-block[data-booking-id="' + id + '"], .m-booking[data-booking-id="' + id + '"]');
-        if (!block) return;
-        
-        // Remove existing split handle
-        var existing = block.querySelector('.split-handle');
-        if (existing) existing.remove();
-        
-        // Add split handle if not the last block of the group
-        if (ids.length > 1 && i < ids.length - 1) {
-          var splitHandle = document.createElement('div');
-          splitHandle.className = 'split-handle';
-          splitHandle.dataset.bookingId = id;
-          splitHandle.title = t('schedule.split_booking');
-          // Clicks are handled by capture-phase delegation on #schedule-grid
-          block.appendChild(splitHandle);
-        }
-      });
-    }
-    updateGroupHandles(leftIds);
-    updateGroupHandles(rightIds);
-  }
-
+  // No question first: the toast offers undo, and so does ⌘Z / Ctrl+Z
   window.deleteBooking = async function (id) {
     var editRange = typeof getEditRangeMode === 'function' ? getEditRangeMode() : 'day';
     var deleteAll = editRange === 'all' && _editSpanContext && _editSpanContext.ids && _editSpanContext.ids.length > 1;
 
     if (deleteAll) {
-      if (!confirm(t('schedule.confirm_delete_batch'))) return;
       var batchIds = _editSpanContext.ids.slice();
       var batchSnaps = _allBookings
         .filter(function (b) { return batchIds.indexOf(b.id) >= 0; })
@@ -5031,7 +4361,6 @@
       return;
     }
 
-    if (!confirm(t('schedule.confirm_delete_booking'))) return;
     var delOne = _allBookings.find(function (b) { return b.id === id; });
     var delOneSnap = delOne ? Object.assign({}, delOne) : null;
     var delOneRid = delOneSnap ? delOneSnap.resource_id : null;
@@ -5162,7 +4491,7 @@
   };
 
   window._deleteLeave = async function (id) {
-    if (!confirm(t('schedule.confirm_delete_leave'))) return;
+    if (!(await window.confirmDialog({ title: t('schedule.confirm_delete_leave'), confirmLabel: t('common.delete'), danger: true }))) return;
     try {
       var leaveRow = _allLeave.find(function (l) { return l.id === id; });
       var lrid = leaveRow ? leaveRow.resource_id : null;
@@ -5197,11 +4526,6 @@
       .replace(/"/g, '&quot;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
-  }
-
-  function truncate(str, maxLen) {
-    if (!str) return '';
-    return str.length > maxLen ? str.slice(0, maxLen) + '\u2026' : str;
   }
 
   /* ---- Live Floating Drag HUD Bubble ---- */
@@ -5364,6 +4688,7 @@
 
   /** True when a Bootstrap (or fallback) modal is open. */
   function isModalOpen() {
+    if (document.querySelector('.confirm-dialog[open]')) return true;
     var el = document.getElementById('modal-overlay');
     if (!el) return false;
     return el.classList.contains('show') || el.classList.contains('showing') ||
@@ -5420,6 +4745,28 @@
   function lookupBookingById(bookingId) {
     if (_bookingById && _bookingById[bookingId]) return _bookingById[bookingId];
     return _allBookings.find(function (b) { return b.id === bookingId; });
+  }
+
+  /** Click, tap or Enter: edit the booking or leave under `el`, or book its empty cell. */
+  function activateScheduleTarget(el) {
+    var leaveEl = el.closest('[data-leave-id]');
+    if (leaveEl) {
+      var leaveId = parseInt(leaveEl.dataset.leaveId, 10);
+      var leaveEntry = _allLeave.find(function (l) { return l.id === leaveId; });
+      if (leaveEntry) showEditLeaveModal(leaveEntry);
+      return true;
+    }
+    var block = el.closest('.booking-block, .m-booking');
+    if (block) {
+      var bookingId = parseInt(block.dataset.bookingId, 10);
+      if (bookingId > 0) window.editBooking(bookingId);
+      return true;
+    }
+    var cell = el.closest('.booking-cell, .m-day-cell');
+    if (!cell) return false;
+    var rid = parseInt(cell.dataset.resource, 10);
+    if (canBookForResource(rid)) showBookingModal(null, rid, cell.dataset.date);
+    return true;
   }
 
   /**
@@ -5549,34 +4896,7 @@
 
       if (t.closest('.resize-handle, .resize-handle-left')) return;
 
-      // Leave edit
-      var leaveEl = t.closest('.leave-block[data-leave-id], .m-leave[data-leave-id]');
-      if (leaveEl) {
-        e.stopPropagation();
-        var leaveId = parseInt(leaveEl.dataset.leaveId, 10);
-        var leaveEntry = _allLeave.find(function (l) { return l.id === leaveId; });
-        if (leaveEntry) showEditLeaveModal(leaveEntry);
-        return;
-      }
-
-      // Booking edit
-      var block = t.closest('.booking-block, .m-booking');
-      if (block && !block.classList.contains('leave-block') && !block.classList.contains('m-leave')) {
-        e.stopPropagation();
-        var bookingId = parseInt(block.dataset.bookingId, 10);
-        if (bookingId && bookingId > 0) window.editBooking(bookingId);
-        return;
-      }
-
-      // Empty cell → create
-      var cell = t.closest('.booking-cell, .m-day-cell');
-      if (!cell || !scheduleGrid.contains(cell)) return;
-      if (t.closest('.booking-block, .leave-block, .m-booking, .m-leave')) return;
-      var rid = parseInt(cell.dataset.resource, 10);
-      var date = cell.dataset.date;
-      if (!rid || !date) return;
-      if (!canBookForResource(rid)) return;
-      showBookingModal(null, rid, date);
+      if (activateScheduleTarget(t)) e.stopPropagation();
     }, true);
   }
 
@@ -5597,12 +4917,11 @@
     var workdays = 0;
     var booked = 0;
     var hasOverbookedDay = false;
-    var hasAvailableWeekday = false;
+    var hasAvailableWorkday = false;
 
     for (var i = 0; i < days.length; i++) {
       var d = days[i];
       var dateStr = fmt(d);
-      var wk = isWeekend(d);
       var list = bMap[r.id + '_' + dateStr] || [];
       var dayH = 0;
       for (var j = 0; j < list.length; j++) {
@@ -5610,10 +4929,10 @@
       }
       booked += dayH;
       if (dayH > capPerDay) hasOverbookedDay = true;
-      if (!wk) {
+      if (isScheduleWorkday(d)) {
         workdays++;
         if (dayH < capPerDay && !hasLeaveOnDate(r.id, dateStr)) {
-          hasAvailableWeekday = true;
+          hasAvailableWorkday = true;
         }
       }
     }
@@ -5624,40 +4943,62 @@
       capacity: totalCap,
       pct: pct,
       hasOverbookedDay: hasOverbookedDay,
-      hasAvailableWeekday: hasAvailableWeekday
+      hasAvailableWorkday: hasAvailableWorkday
     };
   }
 
-  function getFilteredResources(resources, days, bMap) {
-    var list = resources || [];
+  function matchesScheduleFilters(r, util) {
+    if (_scheduleFilters.team && teamNameOf(r) !== _scheduleFilters.team) return false;
     var q = (_scheduleFilters.query || '').trim();
-    var teamFilter = _scheduleFilters.team || '';
-    var capFilter = _scheduleFilters.capacity || 'all';
-    var utilById = Object.create(null);
+    if (q && !window.CrewNameSearch.matchesText(q, [r.name, r.team, r.role])) return false;
+    if (_scheduleFilters.capacity === 'available') return util.hasAvailableWorkday;
+    if (_scheduleFilters.capacity === 'overloaded') return util.hasOverbookedDay || util.pct > 100;
+    return true;
+  }
 
-    var filtered = list.filter(function (r) {
-      var util = computeResourceUtilization(r, days, bMap);
-      utilById[r.id] = util;
+  /** Ids of the people the current filters let through. */
+  var _filterMatches = Object.create(null);
 
-      if (teamFilter) {
-        var tm = r.team || t('manage.ungrouped');
-        if (tm !== teamFilter) return false;
-      }
-      if (q) {
-        if (window.CrewNameSearch && typeof window.CrewNameSearch.matchesText === 'function') {
-          var matched = window.CrewNameSearch.matchesText(q, [r.name, r.team, r.role]);
-          if (!matched) return false;
-        } else {
-          var hay = ((r.name || '') + ' ' + (r.team || '') + ' ' + (r.role || '')).toLowerCase();
-          if (hay.indexOf(q.toLowerCase()) === -1) return false;
-        }
-      }
-      if (capFilter === 'available' && !util.hasAvailableWeekday) return false;
-      if (capFilter === 'overloaded' && !(util.hasOverbookedDay || util.pct > 100)) return false;
-      return true;
+  function applyScheduleFilters() {
+    _filterMatches = Object.create(null);
+    (state.resources || []).forEach(function (r) {
+      if (_utilById[r.id] && matchesScheduleFilters(r, _utilById[r.id])) _filterMatches[r.id] = true;
+    });
+    syncScheduleRows();
+    syncGridTabStop();
+  }
+
+  /** Show the rows the filters and collapsed teams allow, and refresh the team headings. */
+  function syncScheduleRows() {
+    var grid = document.getElementById('schedule-grid');
+    if (!grid) return;
+    var teamByRid = Object.create(null);
+    var membersByTeam = Object.create(null);
+    (state.resources || []).forEach(function (r) {
+      var tm = teamNameOf(r);
+      teamByRid[r.id] = tm;
+      if (_filterMatches[r.id]) (membersByTeam[tm] = membersByTeam[tm] || []).push(r);
     });
 
-    return { resources: filtered, utilById: utilById };
+    grid.querySelectorAll('tr[data-rid]').forEach(function (tr) {
+      tr.hidden = !_filterMatches[tr.dataset.rid] || !!_collapsedTeams[teamByRid[tr.dataset.rid]];
+    });
+    grid.querySelectorAll('tr[data-team]').forEach(function (tr) {
+      var members = membersByTeam[tr.dataset.team];
+      var collapsed = !!_collapsedTeams[tr.dataset.team];
+      tr.hidden = !members;
+      tr.classList.toggle('is-collapsed', collapsed);
+      tr.querySelector('button').setAttribute('aria-expanded', String(!collapsed));
+      if (members) {
+        tr.querySelector('.team-meta').textContent =
+          t('schedule.team_members', { count: members.length }) + ' · ' + teamUtilizationPct(members) + '%';
+      }
+    });
+
+    var noMatch = (state.resources || []).length > 0 && Object.keys(membersByTeam).length === 0;
+    var empty = grid.querySelector('.sched-empty-state');
+    if (empty) empty.hidden = !noMatch;
+    grid.querySelectorAll('.schedule-table, .month-scroll').forEach(function (el) { el.hidden = noMatch; });
   }
 
   function populateScheduleFilterOptions(resources, bookings) {
@@ -5719,6 +5060,13 @@
     var clearBtn = document.getElementById('schedule-filter-clear');
     if (clearBtn) clearBtn.hidden = !hasAny;
 
+    // On phones the selects sit behind a button, so say how many are in use
+    var toggle = document.getElementById('schedule-filter-toggle');
+    if (toggle) {
+      var inUse = [_scheduleFilters.team, _scheduleFilters.projectId, _scheduleFilters.capacity !== 'all'].filter(Boolean).length;
+      toggle.querySelector('.sched-filter-count').textContent = inUse || '';
+    }
+
     var searchClear = document.getElementById('schedule-search-clear');
     if (searchClear) searchClear.hidden = !((_scheduleFilters.query || '').trim());
 
@@ -5737,6 +5085,7 @@
     var grid = document.getElementById('schedule-grid');
     if (!grid) return;
     var pid = _scheduleFilters.projectId ? String(_scheduleFilters.projectId) : '';
+    if (!pid && !grid.classList.contains('schedule-spotlight-active')) return;
     grid.classList.toggle('schedule-spotlight-active', !!pid);
     grid.querySelectorAll('.booking-block, .m-booking').forEach(function (el) {
       if (!pid) {
@@ -5759,9 +5108,8 @@
     var projSel = document.getElementById('schedule-filter-project');
     if (projSel) projSel.value = '';
     syncScheduleFilterChrome();
-    if (typeof window.rerenderScheduleFromCache === 'function') {
-      window.rerenderScheduleFromCache();
-    }
+    applyProjectSpotlight();
+    applyScheduleFilters();
   }
 
   /* ---- Rich Hover Card ---- */
@@ -5938,7 +5286,6 @@
     var menuEl = null;
     var activeBookingId = null;
     var open = false;
-    var lastTriggerEl = null;
 
     function ensureMenu() {
       if (menuEl && menuEl.isConnected) return menuEl;
@@ -5974,81 +5321,44 @@
       if (!open) return;
       open = false;
       activeBookingId = null;
-      if (menuEl) {
-        menuEl.classList.remove('open');
-        menuEl.hidden = true;
-      }
-      if (restoreFocus && lastTriggerEl && lastTriggerEl.focus) {
-        try { lastTriggerEl.focus(); } catch (_) {}
-      }
-      lastTriggerEl = null;
+      var returnFocus = restoreFocus || menuEl.contains(document.activeElement);
+      menuEl.classList.remove('open');
+      menuEl.hidden = true;
+      if (returnFocus) syncGridTabStop(true);
     }
 
+    /** Change a few fields of one booking at once, sending only those fields. */
     async function quickUpdateBookingField(booking, patch, undoLabel) {
       var rid = booking.resource_id;
       var bid = booking.id;
-      var prev = {
-        hours: booking.hours,
-        is_tentative: booking.is_tentative
-      };
-      var nextHours = patch.hours !== undefined ? patch.hours : booking.hours;
-      var nextTentative = patch.is_tentative !== undefined ? patch.is_tentative : !!booking.is_tentative;
+      var prev = {};
+      Object.keys(patch).forEach(function (field) { prev[field] = booking[field]; });
 
-      // Optimistic apply
-      booking.hours = nextHours;
-      booking.is_tentative = nextTentative ? 1 : 0;
-      renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+      function applyLocal(values, highlight) {
+        var cur = lookupBookingById(bid);
+        if (cur) Object.assign(cur, values);
+        renderScheduleRowsOptimistic(rid, highlight ? { highlightIds: [bid] } : null);
+      }
 
-      var body = {
-        resource_id: booking.resource_id,
-        project_id: booking.project_id,
-        project_scope_id: booking.project_scope_id || null,
-        date: booking.date,
-        hours: nextHours,
-        is_tentative: nextTentative,
-        notes: booking.notes || ''
-      };
-
+      applyLocal(patch, true);
       try {
-        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, {
-          method: 'PUT',
-          body: body
-        });
+        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, { method: 'PUT', body: patch });
         invalidateScheduleApiCaches();
         pushScheduleUndo(undoLabel, async function () {
-          var cur = lookupBookingById(bid);
-          if (cur) {
-            cur.hours = prev.hours;
-            cur.is_tentative = prev.is_tentative ? 1 : 0;
-          }
-          renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+          applyLocal(prev, true);
           try {
             await api('/api/bookings/' + bid, {
               method: 'PUT',
-              body: Object.assign({}, body, {
-                hours: prev.hours,
-                is_tentative: !!prev.is_tentative,
-                force: true
-              })
+              body: Object.assign({}, prev, { expected: patch, force: true })
             });
             invalidateScheduleApiCaches();
           } catch (err) {
-            if (cur) {
-              cur.hours = nextHours;
-              cur.is_tentative = nextTentative ? 1 : 0;
-            }
-            renderScheduleRowsOptimistic(rid);
+            applyLocal(patch);
             throw err;
-          }
-        }, {
-          remapIds: function (idMap) {
-            if (idMap[bid] != null) bid = idMap[bid];
           }
         });
       } catch (err) {
-        booking.hours = prev.hours;
-        booking.is_tentative = prev.is_tentative;
-        renderScheduleRowsOptimistic(rid);
+        applyLocal(prev);
         toast(t('schedule.update_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
       }
     }
@@ -6122,7 +5432,7 @@
       var m = ensureMenu();
       m.textContent = '';
       activeBookingId = booking.id;
-      lastTriggerEl = triggerEl || null;
+      if (triggerEl) rememberGridStop(triggerEl);
 
       var canEdit = canBookForResource(booking.resource_id);
       var span = findBookingSpanSegment(booking);
@@ -6185,7 +5495,7 @@
         tentBtn.textContent = booking.is_tentative ? t('schedule.ctx_confirm') : t('schedule.ctx_tentative');
         tentBtn.addEventListener('click', function () {
           close(false);
-          var nextTent = !booking.is_tentative;
+          var nextTent = booking.is_tentative ? 0 : 1;
           quickUpdateBookingField(
             booking,
             { is_tentative: nextTent },
@@ -6193,6 +5503,18 @@
           );
         });
         m.appendChild(tentBtn);
+
+        // Move: pick the destination next. Works by touch and keyboard, and across weeks.
+        var moveBtn = document.createElement('button');
+        moveBtn.type = 'button';
+        moveBtn.className = 'scm-item';
+        moveBtn.setAttribute('role', 'menuitem');
+        moveBtn.textContent = t('schedule.ctx_move');
+        moveBtn.addEventListener('click', function () {
+          close(false);
+          bookingMover.start(booking);
+        });
+        m.appendChild(moveBtn);
 
         // Duplicate next day
         var dupBtn = document.createElement('button');
@@ -6290,6 +5612,7 @@
       open: openForBooking,
       close: close,
       isOpen: function () { return open; },
+      isOpenFor: function (bookingId) { return open && activeBookingId === bookingId; },
       contains: function (node) { return !!(menuEl && menuEl.contains(node)); }
     };
   })();
@@ -6343,7 +5666,10 @@
       { keys: 'N', label: t('schedule.sc_new') },
       { keys: modKey + ' + Z', label: t('schedule.sc_undo') },
       { keys: 'Alt + Drag', label: t('schedule.sc_copy') },
-      { keys: 'Right Click', label: t('schedule.sc_context') }
+      { keys: 'Right Click', label: t('schedule.sc_context') },
+      { keys: 'Tab, ↑ ↓ ← →', label: t('schedule.sc_grid') },
+      { keys: 'Enter', label: t('schedule.sc_open') },
+      { keys: 'Shift + F10', label: t('schedule.sc_menu') }
     ];
     pop.textContent = '';
     var title = document.createElement('div');
@@ -6397,9 +5723,7 @@
       function applySearch(val) {
         _scheduleFilters.query = val || '';
         syncScheduleFilterChrome();
-        if (typeof window.rerenderScheduleFromCache === 'function') {
-          window.rerenderScheduleFromCache();
-        }
+        applyScheduleFilters();
       }
       if (window.CrewNameSearch && typeof window.CrewNameSearch.bindInput === 'function') {
         window.CrewNameSearch.bindInput(searchInput, function (val) {
@@ -6429,9 +5753,7 @@
         }
         _scheduleFilters.query = '';
         syncScheduleFilterChrome();
-        if (typeof window.rerenderScheduleFromCache === 'function') {
-          window.rerenderScheduleFromCache();
-        }
+        applyScheduleFilters();
       });
     }
 
@@ -6439,9 +5761,7 @@
       teamSelect.addEventListener('change', function () {
         _scheduleFilters.team = teamSelect.value || '';
         syncScheduleFilterChrome();
-        if (typeof window.rerenderScheduleFromCache === 'function') {
-          window.rerenderScheduleFromCache();
-        }
+        applyScheduleFilters();
       });
     }
 
@@ -6459,9 +5779,15 @@
         if (!btn) return;
         _scheduleFilters.capacity = btn.dataset.cap || 'all';
         syncScheduleFilterChrome();
-        if (typeof window.rerenderScheduleFromCache === 'function') {
-          window.rerenderScheduleFromCache();
-        }
+        applyScheduleFilters();
+      });
+    }
+
+    var filterToggle = document.getElementById('schedule-filter-toggle');
+    if (filterToggle) {
+      filterToggle.addEventListener('click', function () {
+        var open = document.getElementById('schedule-filter-more').classList.toggle('is-open');
+        filterToggle.setAttribute('aria-expanded', String(open));
       });
     }
 
@@ -6534,6 +5860,7 @@
         if (!booking) return;
         e.preventDefault();
         e.stopPropagation();
+        if (bookingContextMenu.isOpenFor(bid)) return; // a long press already opened it
         bookingContextMenu.open(booking, e.clientX, e.clientY, block);
       });
 
@@ -6544,9 +5871,7 @@
         var tm = teamRow.dataset.team;
         if (!tm) return;
         _collapsedTeams[tm] = !_collapsedTeams[tm];
-        if (typeof window.rerenderScheduleFromCache === 'function') {
-          window.rerenderScheduleFromCache();
-        }
+        applyScheduleFilters();
       });
 
       // Empty-state reset button inside grid
@@ -6555,6 +5880,311 @@
         if (resetBtn) resetScheduleFilters();
       });
     }
+  });
+
+
+  /* schedule/09-keyboard-touch.js — keyboard focus in the grid, "Move to…" mode, long press */
+
+  /* ---- Keyboard focus ----
+   * The grid is one Tab stop. Arrow keys move between team headings, day cells and
+   * the bookings inside them. Only the current stop carries tabindex/aria-label:
+   * a month view has thousands of cells, so they are described when reached.
+   */
+  var GRID_CELL = '.booking-cell, .m-day-cell';
+  var GRID_BLOCK = '.booking-block, .m-booking, .m-leave';
+  var _gridStop = null; // { team } or { rid, date, blockId }
+
+  function blockIdOf(el) {
+    return el.dataset.bookingId ? 'b' + el.dataset.bookingId : 'l' + el.dataset.leaveId;
+  }
+
+  function rememberGridStop(el) {
+    var block = el.closest(GRID_BLOCK);
+    var cell = el.closest(GRID_CELL);
+    var teamRow = el.closest('tr[data-team]');
+    if (cell) {
+      _gridStop = { rid: cell.dataset.resource, date: cell.dataset.date, blockId: block ? blockIdOf(block) : null };
+    } else if (teamRow) {
+      _gridStop = { team: teamRow.dataset.team, date: _gridStop && _gridStop.date };
+    }
+  }
+
+  function visibleGridRows(grid) {
+    return Array.prototype.filter.call(grid.querySelectorAll('tr[data-rid], tr[data-team]'), function (tr) { return !tr.hidden; });
+  }
+
+  /** The row's cell on `date`, or its nearest edge when the view has moved on. */
+  function cellOnDate(tr, date) {
+    var cells = tr.querySelectorAll(GRID_CELL);
+    if (!cells.length) return null;
+    if (!date || date < cells[0].dataset.date) return cells[0];
+    for (var i = 0; i < cells.length; i++) {
+      if (cells[i].dataset.date === date) return cells[i];
+    }
+    return cells[cells.length - 1];
+  }
+
+  /** Element for the remembered stop, or a sensible start: today, else the first day. */
+  function currentGridStop(grid) {
+    var stop = _gridStop || {};
+    var rows = visibleGridRows(grid);
+    if (stop.team) {
+      var teamRow = rows.find(function (tr) { return tr.dataset.team === stop.team; });
+      if (teamRow) return teamRow.querySelector('button');
+    }
+    // A booking keeps focus when it is moved to another day or person
+    var id = stop.blockId && stop.blockId.slice(1);
+    var block = id && grid.querySelector(stop.blockId[0] === 'b' ? '[data-booking-id="' + id + '"]' : '[data-leave-id="' + id + '"]');
+    if (block && !block.closest('tr').hidden) return block;
+    var people = rows.filter(function (tr) { return tr.dataset.rid; });
+    var row = people.find(function (tr) { return tr.dataset.rid === stop.rid; }) || people[0];
+    if (row) return cellOnDate(row, stop.date || fmt(new Date()));
+    return rows[0] ? rows[0].querySelector('button') : null;
+  }
+
+  function describeGridStop(el) {
+    if (el.tagName === 'BUTTON') return; // team headings already have a name
+    var cell = el.closest(GRID_CELL);
+    var rid = Number(cell.dataset.resource);
+    var date = cell.dataset.date;
+    var d = new Date(date + 'T00:00:00');
+    var place = getResourceName(rid) + ', ' + shortMonth(d) + ' ' + d.getDate() + ' ' + shortDay(d);
+    if (el === cell) {
+      var leave = _allLeave.find(function (l) { return l.resource_id === rid && l.date === date; });
+      var hours = getDayBookedHours(rid, date);
+      cell.setAttribute('aria-label', place + ', ' + (leave ? getLeaveLabel(leave.type)
+        : hours ? t('schedule.a11y_booked', { hours: hours }) : t('schedule.a11y_free')));
+      return;
+    }
+    el.setAttribute('role', 'button');
+    var booking = _bookingById[el.dataset.bookingId];
+    if (!booking) {
+      el.setAttribute('aria-label', el.textContent + ', ' + place);
+      return;
+    }
+    var bar = findBookingSpanSegment(booking);
+    el.setAttribute('aria-label', [
+      booking.project_name + (booking.scope_name ? ' - ' + booking.scope_name : ''),
+      booking.hours + 'h',
+      formatDateRangeShort(bar[0].date, bar[bar.length - 1].date),
+      booking.is_tentative ? t('schedule.tentative') : '',
+      place
+    ].filter(Boolean).join(', '));
+  }
+
+  /** Make `el` the grid's Tab stop and, unless told otherwise, focus it. */
+  function setGridStop(el, focus) {
+    var grid = document.getElementById('schedule-grid');
+    grid.querySelectorAll('[tabindex="0"]').forEach(function (old) { old.tabIndex = -1; });
+    if (!el) return;
+    el.tabIndex = 0;
+    describeGridStop(el);
+    if (!focus) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  /** After a redraw, put the Tab stop (and focus, if the grid had it) back in place. */
+  function syncGridTabStop(focus) {
+    var grid = document.getElementById('schedule-grid');
+    if (grid) setGridStop(currentGridStop(grid), focus);
+  }
+
+  /** Next stop in a direction, or null at the edge. */
+  function neighbourGridStop(grid, el, key) {
+    var tr = el.closest('tr');
+    var cell = el.closest(GRID_CELL);
+    var stopsIn = function (c) {
+      // While choosing a destination only the days matter
+      return bookingMover.isActive() ? [c] : [c].concat(Array.prototype.slice.call(c.querySelectorAll(GRID_BLOCK)));
+    };
+
+    if (key === 'ArrowUp' || key === 'ArrowDown') {
+      var step = key === 'ArrowDown' ? 1 : -1;
+      if (cell) {
+        var stops = stopsIn(cell);
+        var within = stops[stops.indexOf(el) + step];
+        if (within) return within;
+      }
+      var rows = visibleGridRows(grid);
+      var row = rows[rows.indexOf(tr) + step];
+      if (!row) return null;
+      if (row.dataset.team) return row.querySelector('button');
+      var target = stopsIn(cellOnDate(row, _gridStop && _gridStop.date));
+      return step > 0 ? target[0] : target[target.length - 1];
+    }
+
+    if (!cell) return null;
+    if (key === 'Home' || key === 'End') {
+      var all = tr.querySelectorAll(GRID_CELL);
+      return all[key === 'Home' ? 0 : all.length - 1];
+    }
+    var beside = key === 'ArrowRight' ? cell.nextElementSibling : cell.previousElementSibling;
+    if (!beside || !beside.matches(GRID_CELL)) return null;
+    if (el === cell) return beside;
+    // From a booking, stay in its lane if something is there
+    return Array.prototype.find.call(beside.querySelectorAll(GRID_BLOCK), function (b) {
+      return Math.abs(b.offsetTop - el.offsetTop) < 4;
+    }) || beside;
+  }
+
+  /* ---- "Move to…" mode ----
+   * The alternative to dragging, for touch and keyboard: choose the booking, then the
+   * day (and person) it should start on. Changing week or month in between is fine.
+   */
+  var bookingMover = (function () {
+    var segment = null;
+    var banner = null;
+    var preview = [];
+
+    function gridEl() { return document.getElementById('schedule-grid'); }
+
+    function clearPreview() {
+      preview.forEach(function (c) { c.classList.remove('move-preview'); });
+      preview = [];
+    }
+
+    function deltaTo(cell) {
+      return Math.round((Date.parse(cell.dataset.date) - Date.parse(segment[0].date)) / 86400000);
+    }
+
+    function showPreview(cell) {
+      clearPreview();
+      if (!canBookForResource(Number(cell.dataset.resource))) return;
+      var delta = deltaTo(cell);
+      segment.forEach(function (b) {
+        var target = cell.parentNode.querySelector('[data-date="' + addDaysYmd(b.date, delta) + '"]:is(' + GRID_CELL + ')');
+        if (target) preview.push(target);
+      });
+      preview.forEach(function (c) { c.classList.add('move-preview'); });
+    }
+
+    function start(booking) {
+      cancel();
+      // Copies: the originals leave memory when the view changes week
+      segment = findBookingSpanSegment(booking).map(function (b) { return Object.assign({}, b); });
+      banner = document.createElement('div');
+      banner.className = 'schedule-move-bar';
+      banner.innerHTML = '<span role="status"></span><button type="button" class="btn btn-outline btn-sm">' + esc(t('common.cancel')) + '</button>';
+      banner.querySelector('button').addEventListener('click', function () { cancel(); syncGridTabStop(true); });
+      document.getElementById('page-schedule').appendChild(banner);
+      banner.firstChild.textContent = t('schedule.move_pick', { project: booking.project_name, days: segment.length });
+      var grid = gridEl();
+      grid.classList.add('is-placing');
+      var first = grid.querySelector('[data-booking-id="' + segment[0].id + '"]');
+      if (first) setGridStop(first.closest(GRID_CELL), true);
+    }
+
+    function cancel() {
+      if (!segment) return;
+      segment = null;
+      clearPreview();
+      banner.remove();
+      gridEl().classList.remove('is-placing');
+    }
+
+    function place(cell) {
+      var rid = Number(cell.dataset.resource);
+      if (!canBookForResource(rid)) {
+        toast(t('schedule.no_edit_permission'), 'error');
+        return;
+      }
+      var delta = deltaTo(cell);
+      if (delta !== 0 || rid !== segment[0].resource_id) {
+        if (!moveBookings(segment, delta, rid)) return; // stays active so another day can be picked
+      }
+      _gridStop = { rid: String(rid), date: cell.dataset.date, blockId: 'b' + segment[0].id };
+      var keepFocus = gridEl().contains(document.activeElement) || document.activeElement === document.body;
+      cancel();
+      syncGridTabStop(keepFocus);
+    }
+
+    return { start: start, cancel: cancel, place: place, showPreview: showPreview, isActive: function () { return !!segment; } };
+  })();
+
+  /* ---- Wiring ---- */
+  document.addEventListener('DOMContentLoaded', function () {
+    var grid = document.getElementById('schedule-grid');
+    if (!grid) return;
+
+    grid.addEventListener('focusin', function (e) {
+      rememberGridStop(e.target);
+      var cell = e.target.closest(GRID_CELL);
+      if (cell && bookingMover.isActive()) bookingMover.showPreview(cell);
+    });
+
+    grid.addEventListener('keydown', function (e) {
+      var el = e.target;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !el.matches(GRID_CELL + ', ' + GRID_BLOCK + ', tr[data-team] button')) return;
+      var handled = false;
+      if (/^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(e.key) && !e.shiftKey) {
+        // At the edge the key falls through: ←/→ then turn the page, ↑/↓ scroll
+        var next = neighbourGridStop(grid, el, e.key);
+        if (next) { setGridStop(next, true); handled = true; }
+      } else if ((e.key === 'Enter' || e.key === ' ') && el.tagName !== 'BUTTON') {
+        if (bookingMover.isActive()) bookingMover.place(el.closest(GRID_CELL));
+        else activateScheduleTarget(el);
+        handled = true;
+      } else if ((e.key === 'F10' && e.shiftKey) || e.key === 'ContextMenu') {
+        var booking = _bookingById[el.dataset.bookingId];
+        if (booking) {
+          var rect = el.getBoundingClientRect();
+          bookingContextMenu.open(booking, rect.left + 12, rect.bottom, el);
+          handled = true;
+        }
+      }
+      if (handled) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape' || !bookingMover.isActive() || isModalOpen()) return;
+      bookingMover.cancel();
+      syncGridTabStop(true);
+    });
+
+    // While choosing a destination the grid's own click, drag and split are off
+    ['pointerdown', 'mousedown', 'click'].forEach(function (type) {
+      document.addEventListener(type, function (e) {
+        if (!bookingMover.isActive() || !grid.contains(e.target)) return;
+        var cell = e.target.closest(GRID_CELL);
+        if (!cell) return;
+        e.stopImmediatePropagation();
+        if (type !== 'pointerdown') e.preventDefault();
+        if (type === 'click') bookingMover.place(cell);
+      }, true);
+    });
+    grid.addEventListener('mouseover', function (e) {
+      var cell = bookingMover.isActive() && e.target.closest(GRID_CELL);
+      if (cell) bookingMover.showPreview(cell);
+    });
+
+    // Long press opens the quick-action menu (iOS has no contextmenu event)
+    var pressTimer = null;
+    var pressStart = null;
+    function endPress() {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+    grid.addEventListener('pointerdown', function (e) {
+      endPress();
+      if (e.pointerType !== 'touch' || !e.isPrimary) return;
+      var block = e.target.closest('[data-booking-id]');
+      var booking = block && _bookingById[block.dataset.bookingId];
+      if (!booking) return;
+      pressStart = { x: e.clientX, y: e.clientY };
+      pressTimer = setTimeout(function () {
+        pressTimer = null;
+        grid.addEventListener('pointerup', suppressNextClick, { once: true });
+        bookingContextMenu.open(booking, pressStart.x, pressStart.y, block);
+      }, 450);
+    });
+    grid.addEventListener('pointermove', function (e) {
+      if (pressTimer && Math.hypot(e.clientX - pressStart.x, e.clientY - pressStart.y) > 10) endPress();
+    });
+    ['pointerup', 'pointercancel'].forEach(function (type) { grid.addEventListener(type, endPress); });
   });
 
 })();

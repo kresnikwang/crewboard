@@ -65,12 +65,11 @@ test.describe('Navigation & pages', () => {
     await expect(page.locator('.pc-bulk-count')).toContainText('2');
 
     // Confirm dialog lists both projects.
-    page.once('dialog', (d) => {
-      expect(d.message()).toContain('E2E批量A');
-      expect(d.message()).toContain('E2E批量B');
-      d.accept();
-    });
     await page.locator('#btn-bulk-archive').click();
+    const question = page.locator('.confirm-dialog');
+    await expect(question).toContainText('E2E批量A');
+    await expect(question).toContainText('E2E批量B');
+    await question.getByRole('button', { name: '存档' }).click();
 
     // Both move to the archived tab.
     await expect(page.locator('#tab-archived')).toContainText('2', { timeout: 10000 });

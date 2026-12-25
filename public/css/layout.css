@@ -48,7 +48,7 @@
 }
 .page-header h1 { font-size: 16px; font-weight: 600; line-height: 1.25; letter-spacing: -0.015em; color: var(--text); }
 .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.date-range { font-size: 13px; font-weight: 500; color: var(--text-secondary); min-width: 172px; text-align: center; }
+.date-range { font-size: 13px; font-weight: 500; color: var(--text-secondary); min-width: 224px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; } /* fits the longest range, so prev/next never move */
 
 
 /* === SIDEBAR FOOTER === */

@@ -159,7 +159,7 @@ window.apiBookingWithConflictConfirm = async function apiBookingWithConflictConf
       if (conflicts.length > 8) lines.push('• ' + (typeof t === 'function' ? t('schedule.conflict_more', { count: conflicts.length }) : conflicts.length + ' items'));
       // Only leave conflicts still require confirmation + force
       var title = typeof t === 'function' ? t('schedule.conflict_force_title') : 'Conflicts with leave. Force create/update?';
-      var ok = window.confirm(title + '\n\n' + lines.join('\n'));
+      var ok = await window.confirmDialog({ title: title, body: lines.join('\n'), confirmLabel: t('schedule.conflict_force_ok') });
       if (!ok) throw err;
       var body = Object.assign({}, (opts && opts.body) || {}, { force: true });
       var forced = await window.api(path, Object.assign({}, opts, { body: body }));
@@ -390,6 +390,7 @@ function weekDates(monday) {
 }
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAY_NAMES_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
 function shortDay(date) {
@@ -404,6 +405,12 @@ function shortDay(date) {
   return DAY_NAMES[date.getDay()];
 }
 
+/** Jan / 1月, in the current language. */
+function shortMonth(date) {
+  var isEn = typeof getLang === 'function' && getLang() === 'en';
+  return isEn ? MONTH_NAMES[date.getMonth()] : (date.getMonth() + 1) + t('common.month');
+}
+
 function fmtDate(date) {
   const m = date.getMonth() + 1;
   const d = date.getDate();
@@ -412,8 +419,8 @@ function fmtDate(date) {
 
 /**
  * Language-aware date range label for page headers.
- * zh: 7月20日 - 26日 / 6月29日 - 7月5日 / 2026年12月28日 - 2027年1月3日
- * en: Jul 20 - 26   / Jun 29 - Jul 5   / Dec 28, 2026 - Jan 3, 2027
+ * zh: 7月20日 - 26日 / 6月29日 - 7月5日 / 2027年1月4日 - 10日 / 2026年12月28日 - 2027年1月3日
+ * en: Jul 20 - 26   / Jun 29 - Jul 5   / Jan 4 - 10, 2027   / Dec 28, 2026 - Jan 3, 2027
  */
 function fmtRange(s, e) {
   var sMonth = s.getMonth() + 1, eMonth = e.getMonth() + 1;
@@ -422,20 +429,16 @@ function fmtRange(s, e) {
   var showYear = (sYear !== currentYear || eYear !== currentYear);
   var isEn = typeof getLang === 'function' && getLang() === 'en';
   if (isEn) {
-    var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    var a = MON[sMonth - 1] + ' ' + s.getDate();
-    var b = (sMonth !== eMonth ? MON[eMonth - 1] + ' ' : '') + e.getDate();
-    if (showYear) {
-      return a + ', ' + sYear + ' - ' + (sMonth !== eMonth ? MON[eMonth - 1] + ' ' : '') + e.getDate() + ', ' + eYear;
-    }
+    var a = shortMonth(s) + ' ' + s.getDate();
+    var b = (sMonth !== eMonth || sYear !== eYear ? shortMonth(e) + ' ' : '') + e.getDate();
+    if (sYear !== eYear) return a + ', ' + sYear + ' - ' + b + ', ' + eYear;
+    if (showYear) return a + ' - ' + b + ', ' + eYear;
     return a + ' - ' + b;
   }
-  if (showYear) {
-    return sYear + t('common.year') + sMonth + t('common.month') + s.getDate() + t('common.day') + ' - ' + eYear + t('common.year') + eMonth + t('common.month') + e.getDate() + t('common.day');
-  } else if (sMonth !== eMonth) {
-    return sMonth + t('common.month') + s.getDate() + t('common.day') + ' - ' + eMonth + t('common.month') + e.getDate() + t('common.day');
-  }
-  return sMonth + t('common.month') + s.getDate() + t('common.day') + ' - ' + e.getDate() + t('common.day');
+  var from = (showYear ? sYear + t('common.year') : '') + shortMonth(s) + s.getDate() + t('common.day');
+  var to = (sYear !== eYear ? eYear + t('common.year') : '') +
+    (sMonth !== eMonth || sYear !== eYear ? shortMonth(e) : '') + e.getDate() + t('common.day');
+  return from + ' - ' + to;
 }
 
 function isToday(date) {
@@ -453,6 +456,7 @@ window.fmt = fmt;
 window.addDays = addDays;
 window.weekDates = weekDates;
 window.shortDay = shortDay;
+window.shortMonth = shortMonth;
 window.fmtDate = fmtDate;
 window.fmtRange = fmtRange;
 window.isToday = isToday;
@@ -756,21 +760,39 @@ document.addEventListener('click', function (event) {
 // --------------- Modal (Bootstrap 5 实现) ---------------
 // 全局单例：在页面生命周期内复用同一个 Bootstrap Modal 实例
 var _bsModalInstance = null;
+// Bootstrap ignores show()/hide() while the dialog is still fading. Track what
+// was last asked for and settle it once the running transition ends; otherwise
+// closing during the fade-in leaves an empty dialog open over the page.
+var _modalWanted = false;
+var _modalPhase = 'closed'; // closed | opening | open | closing
 var _triggerElement = null; // 记录触发弹窗的元素，关闭时恢复，防止 aria-hidden 的后代保留焦点产生可访问性问题
 
 function _restoreFocus() {
   if (_triggerElement && typeof _triggerElement.focus === 'function') {
+    // Saving redraws the schedule row the dialog was opened from: use its replacement
+    var target = _triggerElement.isConnected ? _triggerElement
+      : document.querySelector('[role="grid"] [tabindex="0"]');
     try {
-      _triggerElement.focus();
+      if (target) target.focus();
     } catch (e) {}
     _triggerElement = null;
   } else {
-    if (document.activeElement && document.activeElement !== document.body) {
+    // Only drop focus that is still inside the dialog; focus already returned
+    // to the page must stay where it is.
+    var overlay = document.getElementById('modal-overlay');
+    if (overlay && overlay.contains(document.activeElement)) {
       try {
         document.activeElement.blur();
       } catch (e) {}
     }
   }
+}
+
+function _clearModalContent() {
+  var body = document.getElementById('modal-body');
+  var footer = document.getElementById('modal-footer');
+  if (body) body.innerHTML = '';
+  if (footer) footer.innerHTML = '';
 }
 
 function _getModalInstance() {
@@ -789,7 +811,8 @@ function _getModalInstance() {
 }
 
 window.showModal = function showModal(title, bodyHtml, footerHtml) {
-  _triggerElement = document.activeElement; // 记录焦点
+  if (!_modalWanted) _triggerElement = document.activeElement; // 记录焦点
+  _modalWanted = true;
 
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = bodyHtml || '';
@@ -815,26 +838,22 @@ window.showModal = function showModal(title, bodyHtml, footerHtml) {
 };
 
 window.closeModal = function closeModal() {
+  _modalWanted = false;
   var instance = _getModalInstance();
   if (instance) {
-    instance.hide();
+    // While opening, hide() would be ignored: 'shown.bs.modal' closes it instead.
+    if (_modalPhase !== 'opening') {
+      instance.hide();
+    }
   } else {
     var overlay = document.getElementById('modal-overlay');
     if (overlay) {
       overlay.style.display = 'none';
       overlay.classList.remove('show');
     }
+    _restoreFocus();
+    _clearModalContent();
   }
-
-  _restoreFocus(); // 恢复焦点
-
-  // 延迟清除内容（等待 Bootstrap 关闭动画完成）
-  setTimeout(function() {
-    var body = document.getElementById('modal-body');
-    var footer = document.getElementById('modal-footer');
-    if (body) body.innerHTML = '';
-    if (footer) footer.innerHTML = '';
-  }, 300);
 
   // Clear any drag-selection highlights left on the schedule grid
   if (typeof window._clearDragHighlight === 'function') {
@@ -846,16 +865,83 @@ window.closeModal = function closeModal() {
   }
 };
 
+// --------------- Confirm dialog (instead of window.confirm) ---------------
+// A native <dialog>: the browser makes the page inert, keeps focus inside, closes
+// on Esc and gives focus back. Questions raised at the same time wait their turn.
+var _confirmQueue = Promise.resolve();
+
+/**
+ * Ask a yes/no question. Resolves to true only when the confirm button is used.
+ * @param {{title: string, body?: string, confirmLabel: string, danger?: boolean}} opts
+ *   danger: for things that cannot be taken back; Enter then lands on Cancel
+ */
+window.confirmDialog = function confirmDialog(opts) {
+  var answer = _confirmQueue.then(function () { return _askConfirm(opts); });
+  _confirmQueue = answer.catch(function () {});
+  return answer;
+};
+
+function _askConfirm(opts) {
+  return new Promise(function (resolve) {
+    var dialog = document.createElement('dialog');
+    dialog.className = 'confirm-dialog';
+    dialog.setAttribute('aria-labelledby', 'confirm-title');
+    dialog.innerHTML = '<form method="dialog"><h1 id="confirm-title"></h1><p id="confirm-text"></p>' +
+      '<div class="confirm-actions"><button class="btn btn-outline" value="cancel"></button><button class="btn" value="ok"></button></div></form>';
+    dialog.querySelector('h1').textContent = opts.title;
+    var text = dialog.querySelector('p');
+    if (opts.body) {
+      text.textContent = opts.body;
+      dialog.setAttribute('aria-describedby', 'confirm-text');
+    } else {
+      text.remove();
+    }
+    var cancel = dialog.querySelector('[value="cancel"]');
+    var ok = dialog.querySelector('[value="ok"]');
+    cancel.textContent = t('common.cancel');
+    ok.textContent = opts.confirmLabel;
+    ok.classList.add(opts.danger ? 'btn-danger' : 'btn-primary');
+    (opts.danger ? cancel : ok).autofocus = true;
+
+    // Over an edit window, live inside it: Bootstrap pulls focus back otherwise.
+    // Keys stay in here, or Esc would close that window as well.
+    var overlay = document.getElementById('modal-overlay');
+    (overlay && overlay.classList.contains('show') ? overlay : document.body).appendChild(dialog);
+    dialog.addEventListener('keydown', function (e) { e.stopPropagation(); });
+    dialog.addEventListener('close', function () {
+      var confirmed = dialog.returnValue === 'ok';
+      dialog.remove();
+      resolve(confirmed);
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+
 // 监听 Bootstrap Modal 的 hidden 事件，确保内容清空在动画结束后执行
 document.addEventListener('DOMContentLoaded', function() {
   var el = document.getElementById('modal-overlay');
   if (el) {
+    el.addEventListener('show.bs.modal', function() { _modalPhase = 'opening'; });
+    el.addEventListener('shown.bs.modal', function() {
+      _modalPhase = 'open';
+      if (!_modalWanted) window.closeModal();
+    });
+    el.addEventListener('hide.bs.modal', function() {
+      _modalPhase = 'closing';
+      _modalWanted = false; // also reached through Esc, backdrop and the × button
+      // Give focus back once Bootstrap lets go of it, not after the fade-out:
+      // keys pressed in between would go to the page instead
+      setTimeout(_restoreFocus);
+    });
     el.addEventListener('hidden.bs.modal', function() {
+      _modalPhase = 'closed';
+      if (_modalWanted) {
+        // showModal() ran during the fade-out: its content is already in place
+        _getModalInstance().show();
+        return;
+      }
       _restoreFocus(); // 确保手动通过 Esc、点击外部关闭也恢复焦点
-      var body = document.getElementById('modal-body');
-      var footer = document.getElementById('modal-footer');
-      if (body) body.innerHTML = '';
-      if (footer) footer.innerHTML = '';
+      _clearModalContent();
       if (typeof window._clearDragHighlight === 'function') {
         window._clearDragHighlight();
       }

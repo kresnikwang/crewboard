@@ -402,6 +402,19 @@ function migrate(db) {
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)');
   } catch (_) { /* indexes may already exist */ }
 
+  // Recently deleted bookings, kept briefly so an undo restores the exact row
+  // (same id, owner and created_at). Purged by the delete endpoints.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_bookings (
+      id INTEGER PRIMARY KEY,
+      enterprise_id INTEGER NOT NULL,
+      payload TEXT NOT NULL,
+      deleted_by INTEGER,
+      deleted_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_deleted_bookings_at ON deleted_bookings(deleted_at);
+  `);
+
   // Audit logs
   try {
     const { ensureAuditTable } = require('../utils/audit');
