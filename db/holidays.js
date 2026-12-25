@@ -2,6 +2,8 @@
 // Last updated: 2026-07-24
 // type: 'holiday' = 放假, 'workday' = 调休上班
 
+const { listDates } = require('../utils/dates');
+
 const holidays = {
 
   // ===== 2026 =====
@@ -64,9 +66,16 @@ function isMakeupWorkday(dateStr) {
 function isWorkingDay(dateStr) {
   const h = holidays[dateStr];
   if (h) return h.type === 'workday';
-  const d = new Date(dateStr);
-  const day = d.getDay();
+  // A date-only string parses as UTC midnight, so read the UTC weekday too;
+  // getDay() would be off by one on servers west of UTC.
+  const day = new Date(dateStr).getUTCDay();
   return day !== 0 && day !== 6;
 }
 
-module.exports = { holidays, getHoliday, isHoliday, isMakeupWorkday, isWorkingDay };
+/** Working days from start to end, inclusive. */
+function countWorkingDays(start, end) {
+  if (!start || !end) return 0;
+  return listDates(start, end).filter(isWorkingDay).length;
+}
+
+module.exports = { holidays, getHoliday, isHoliday, isMakeupWorkday, isWorkingDay, countWorkingDays };

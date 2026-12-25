@@ -3,7 +3,7 @@
  */
 const express = require('express');
 const ExcelJS = require('exceljs');
-const { isWorkingDay } = require('../../db/holidays');
+const { countWorkingDays } = require('../../db/holidays');
 const { L } = require('../../utils/server-i18n');
 
 module.exports = function register(router, ctx) {
@@ -28,13 +28,7 @@ router.get('/export/utilization', async (req, res) => {
   if (!entId) return res.status(400).json({ error: L(req, 'common.missing_enterprise_info') });
   const rows = db.prepare(sql).all(start, end, start, end, entId);
 
-  let workingDays = 0;
-  const d = new Date(start);
-  const endDate = new Date(end);
-  while (d <= endDate) {
-    if (isWorkingDay(d.toISOString().split('T')[0])) workingDays++;
-    d.setDate(d.getDate() + 1);
-  }
+  const workingDays = countWorkingDays(start, end);
 
   const wb = new ExcelJS.Workbook();
   wb.creator = 'CrewBoard';

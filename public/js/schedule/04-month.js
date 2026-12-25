@@ -61,18 +61,12 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
   Object.keys(teams).forEach(function (teamName) {
     var members = teams[teamName];
     var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-    var avgPct = 0;
-    if (utilById && members.length) {
-      var sumPct = 0;
-      members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
-      avgPct = Math.round(sumPct / members.length);
-    }
     /* Team divider */
     bodyHTML += '<tr class="m-team-row is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td class="m-res-cell m-team-label">' +
       '<div class="team-header-inner">' +
         '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
         '<span class="team-label">' + esc(teamName) + '</span>' +
-        '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
+        '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + teamUtilizationPct(members, utilById) + '%</span>' +
       '</div></td>';
     for (var di = 0; di < totalDays; di++) bodyHTML += '<td></td>';
     bodyHTML += '</tr>';
@@ -213,10 +207,11 @@ function buildMonthResourceRow(r, days, bMap, lMap, util) {
       html += '</div>';
     });
 
-    /* Utilization bar */
-    if (totalH > 0 && !weekend) {
+    /* Daily load bar — red is reserved for more hours than the person has */
+    var overbooked = totalH > maxH;
+    if (totalH > 0 && (overbooked || isScheduleWorkday(d))) {
       var pct = Math.min(Math.round((totalH / maxH) * 100), 100);
-      var barCls = pct >= 100 ? 'red' : (pct >= 75 ? 'yellow' : 'green');
+      var barCls = overbooked ? 'red' : (pct >= 75 ? 'yellow' : 'green');
       html += '<div class="m-util-bar"><div class="m-util-fill ' + barCls + '" style="width:' + pct + '%"></div></div>';
     }
 

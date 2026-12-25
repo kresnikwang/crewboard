@@ -14,12 +14,11 @@ function computeResourceUtilization(r, days, bMap) {
   var workdays = 0;
   var booked = 0;
   var hasOverbookedDay = false;
-  var hasAvailableWeekday = false;
+  var hasAvailableWorkday = false;
 
   for (var i = 0; i < days.length; i++) {
     var d = days[i];
     var dateStr = fmt(d);
-    var wk = isWeekend(d);
     var list = bMap[r.id + '_' + dateStr] || [];
     var dayH = 0;
     for (var j = 0; j < list.length; j++) {
@@ -27,10 +26,10 @@ function computeResourceUtilization(r, days, bMap) {
     }
     booked += dayH;
     if (dayH > capPerDay) hasOverbookedDay = true;
-    if (!wk) {
+    if (isScheduleWorkday(d)) {
       workdays++;
       if (dayH < capPerDay && !hasLeaveOnDate(r.id, dateStr)) {
-        hasAvailableWeekday = true;
+        hasAvailableWorkday = true;
       }
     }
   }
@@ -41,7 +40,7 @@ function computeResourceUtilization(r, days, bMap) {
     capacity: totalCap,
     pct: pct,
     hasOverbookedDay: hasOverbookedDay,
-    hasAvailableWeekday: hasAvailableWeekday
+    hasAvailableWorkday: hasAvailableWorkday
   };
 }
 
@@ -69,7 +68,7 @@ function getFilteredResources(resources, days, bMap) {
         if (hay.indexOf(q.toLowerCase()) === -1) return false;
       }
     }
-    if (capFilter === 'available' && !util.hasAvailableWeekday) return false;
+    if (capFilter === 'available' && !util.hasAvailableWorkday) return false;
     if (capFilter === 'overloaded' && !(util.hasOverbookedDay || util.pct > 100)) return false;
     return true;
   });

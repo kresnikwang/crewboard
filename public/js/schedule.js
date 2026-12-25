@@ -386,6 +386,25 @@
   /* schedule/02-load-render.js — part of schedule module (bundled into schedule.js) */
   var _lastHolidaysMap = {};
 
+  /** Same rule as Reports: public holidays are off, make-up weekends are working days. */
+  function isScheduleWorkday(d) {
+    var holiday = _lastHolidaysMap[fmt(d)];
+    return holiday ? holiday.type === 'workday' : !isWeekend(d);
+  }
+
+  /** Booked ÷ capacity over the whole team, as in Reports (not a mean of percentages). */
+  function teamUtilizationPct(members, utilById) {
+    var booked = 0;
+    var capacity = 0;
+    members.forEach(function (m) {
+      var util = utilById && utilById[m.id];
+      if (!util) return;
+      booked += util.booked;
+      capacity += util.capacity;
+    });
+    return capacity > 0 ? Math.round((booked / capacity) * 100) : 0;
+  }
+
   function buildResourceUtilHTML(util) {
     if (!util) return '';
     var pct = util.pct || 0;
@@ -831,17 +850,11 @@
     Object.keys(teams).forEach(function (teamName) {
       var members = teams[teamName];
       var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-      var avgPct = 0;
-      if (utilById && members.length) {
-        var sumPct = 0;
-        members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
-        avgPct = Math.round(sumPct / members.length);
-      }
       html += '<tr class="team-divider is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td>' +
         '<div class="team-header-inner">' +
           '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
           '<span class="team-label">' + esc(teamName) + '</span>' +
-          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
+          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + teamUtilizationPct(members, utilById) + '%</span>' +
         '</div></td>';
       for (var di = 0; di < days.length; di++) html += '<td></td>';
       html += '</tr>';
@@ -2568,18 +2581,12 @@
     Object.keys(teams).forEach(function (teamName) {
       var members = teams[teamName];
       var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-      var avgPct = 0;
-      if (utilById && members.length) {
-        var sumPct = 0;
-        members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
-        avgPct = Math.round(sumPct / members.length);
-      }
       /* Team divider */
       bodyHTML += '<tr class="m-team-row is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td class="m-res-cell m-team-label">' +
         '<div class="team-header-inner">' +
           '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
           '<span class="team-label">' + esc(teamName) + '</span>' +
-          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
+          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + teamUtilizationPct(members, utilById) + '%</span>' +
         '</div></td>';
       for (var di = 0; di < totalDays; di++) bodyHTML += '<td></td>';
       bodyHTML += '</tr>';
@@ -2720,10 +2727,11 @@
         html += '</div>';
       });
 
-      /* Utilization bar */
-      if (totalH > 0 && !weekend) {
+      /* Daily load bar — red is reserved for more hours than the person has */
+      var overbooked = totalH > maxH;
+      if (totalH > 0 && (overbooked || isScheduleWorkday(d))) {
         var pct = Math.min(Math.round((totalH / maxH) * 100), 100);
-        var barCls = pct >= 100 ? 'red' : (pct >= 75 ? 'yellow' : 'green');
+        var barCls = overbooked ? 'red' : (pct >= 75 ? 'yellow' : 'green');
         html += '<div class="m-util-bar"><div class="m-util-fill ' + barCls + '" style="width:' + pct + '%"></div></div>';
       }
 
@@ -5257,12 +5265,11 @@
     var workdays = 0;
     var booked = 0;
     var hasOverbookedDay = false;
-    var hasAvailableWeekday = false;
+    var hasAvailableWorkday = false;
 
     for (var i = 0; i < days.length; i++) {
       var d = days[i];
       var dateStr = fmt(d);
-      var wk = isWeekend(d);
       var list = bMap[r.id + '_' + dateStr] || [];
       var dayH = 0;
       for (var j = 0; j < list.length; j++) {
@@ -5270,10 +5277,10 @@
       }
       booked += dayH;
       if (dayH > capPerDay) hasOverbookedDay = true;
-      if (!wk) {
+      if (isScheduleWorkday(d)) {
         workdays++;
         if (dayH < capPerDay && !hasLeaveOnDate(r.id, dateStr)) {
-          hasAvailableWeekday = true;
+          hasAvailableWorkday = true;
         }
       }
     }
@@ -5284,7 +5291,7 @@
       capacity: totalCap,
       pct: pct,
       hasOverbookedDay: hasOverbookedDay,
-      hasAvailableWeekday: hasAvailableWeekday
+      hasAvailableWorkday: hasAvailableWorkday
     };
   }
 
@@ -5312,7 +5319,7 @@
           if (hay.indexOf(q.toLowerCase()) === -1) return false;
         }
       }
-      if (capFilter === 'available' && !util.hasAvailableWeekday) return false;
+      if (capFilter === 'available' && !util.hasAvailableWorkday) return false;
       if (capFilter === 'overloaded' && !(util.hasOverbookedDay || util.pct > 100)) return false;
       return true;
     });

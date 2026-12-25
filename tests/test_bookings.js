@@ -159,6 +159,17 @@ async function main() {
     const staleDelete = await call('POST', '/api/bookings/batch-delete', { ids: [f.id], expected: { [f.id]: { notes: '旧备注' } } }, admin);
     assert('内容已变时拒绝撤销删除', staleDelete.status === 409 && rows('2032-06-01', '2032-06-07').length === 1, staleDelete);
 
+    console.log('\n📋 工作日计算');
+    const { countWorkingDays, isWorkingDay } = require('../db/holidays');
+    const originalTz = process.env.TZ;
+    for (const tz of ['Asia/Shanghai', 'America/Toronto', 'UTC']) {
+      process.env.TZ = tz;
+      assert(`${tz}: 周末与节假日判断不受时区影响`,
+        isWorkingDay('2026-11-02') && !isWorkingDay('2026-11-07') && !isWorkingDay('2026-11-08')
+        && countWorkingDays('2026-11-02', '2026-11-08') === 5 && countWorkingDays('2026-10-05', '2026-10-11') === 3);
+    }
+    if (originalTz === undefined) delete process.env.TZ; else process.env.TZ = originalTz;
+
     console.log('\n📋 变更通知');
     const g = await book({ date: '2032-07-05', end_date: '2032-07-07' });
     await new Promise((r) => setTimeout(r, 100));

@@ -32,7 +32,7 @@
   font-size: 12px; font-weight: 600; color: #fff; flex-shrink: 0;
   box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.08);
 }
-.resource-info { min-width: 0; }
+.resource-info { min-width: 0; flex: 1; }
 .resource-name { font-size: 13.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .resource-role { font-size: 11.5px; color: var(--text-tertiary); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .team-divider td { background: var(--bg); padding: 6px 16px !important; height: auto !important; border-right: none; border-bottom: 1px solid var(--border); }
@@ -1217,8 +1217,8 @@
   margin-top: 4px;
 }
 .res-util-bar {
-  flex: 1;
-  max-width: 78px;
+  /* Same length in every row, so bars can be compared down the column */
+  flex: 0 1 72px;
   height: 4px;
   border-radius: 999px;
   background: #ECEEF2;
@@ -1234,6 +1234,7 @@
 .res-util-fill.high { background: #F59E0B; }
 .res-util-fill.over { background: #EF4444; }
 .res-util-pct {
+  flex: 0 0 34px;
   font-size: 10.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
