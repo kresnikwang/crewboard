@@ -6,10 +6,11 @@
 
 | 命令 | 覆盖范围 | 说明 |
 | --- | --- | --- |
-| `npm test` | 中文搜索 + security + regression + email | 默认搜索逻辑与 API 测试集合 |
+| `npm test` | 中文搜索 + security + regression + bookings + email | 默认搜索逻辑与 API 测试集合 |
 | `npm run test:search` | 中文、拼音、多字段、输入法 | 独立 Node 测试，不启动服务或触碰数据库 |
 | `npm run test:security` | 租户隔离、权限、限流、冲突、审计 | 认证和授权改动优先运行 |
 | `npm run test:regression` | 认证、主数据、排班、请假、工时、报表 | 后端回归烟测 |
+| `npm run test:bookings` | 排程范围编辑、批量修改、撤销恢复、并发修改保护、变更通知 | 使用本地 webhook sink，不发送真实消息 |
 | `npm run test:email` | 忘记密码、邀请邮件 | 使用本地 SMTP sink，不发送真实邮件 |
 | `npm run test:project` | 新建项目及权限场景 | 历史独立脚本，固定使用 `3099`，需先启动测试服务 |
 | `npm run test:resource` | 协同管理、工作范围、报表导出 | 历史独立脚本，固定使用 `3099`，需先启动测试服务 |

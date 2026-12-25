@@ -284,10 +284,7 @@ async function executeUndoEntry(entry) {
   }
 }
 
-function pushScheduleUndo(label, undoFn, optsOrType) {
-  var opts = (optsOrType && typeof optsOrType === 'object')
-    ? optsOrType
-    : { toastType: typeof optsOrType === 'string' ? optsOrType : 'success' };
+function pushScheduleUndo(label, undoFn) {
   var ownerKey = currentUndoOwnerKey();
   if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
     _scheduleUndoStack = [];
@@ -300,7 +297,6 @@ function pushScheduleUndo(label, undoFn, optsOrType) {
   var entry = {
     label: label,
     undoFn: undoFn,
-    remapIds: typeof opts.remapIds === 'function' ? opts.remapIds : null,
     ownerKey: ownerKey,
     done: false,
     toastCtrl: null
@@ -309,7 +305,7 @@ function pushScheduleUndo(label, undoFn, optsOrType) {
   if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
 
   var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
-  entry.toastCtrl = toast(label, opts.toastType || 'success', {
+  entry.toastCtrl = toast(label, 'success', {
     actionLabel: t('schedule.undo'),
     actionHint: hint,
     duration: 6500,
@@ -319,19 +315,6 @@ function pushScheduleUndo(label, undoFn, optsOrType) {
   });
   _activeUndoToast = entry.toastCtrl;
   return entry;
-}
-
-function remapUndoStackIds(oldToNewMap) {
-  if (!oldToNewMap) return;
-  var keys = Object.keys(oldToNewMap);
-  if (!keys.length) return;
-  for (var i = 0; i < _scheduleUndoStack.length; i++) {
-    var entry = _scheduleUndoStack[i];
-    if (!entry || entry.done) continue;
-    if (typeof entry.remapIds === 'function') {
-      entry.remapIds(oldToNewMap);
-    }
-  }
 }
 
 function undoLastScheduleAction() {
@@ -348,128 +331,40 @@ function undoLastScheduleAction() {
 }
 window.undoLastScheduleAction = undoLastScheduleAction;
 
+/** The fields undo compares, so it never overwrites someone else's newer change. */
+var UNDO_GUARD_FIELDS = ['resource_id', 'project_id', 'project_scope_id', 'date', 'hours', 'is_tentative', 'notes'];
+
+/** { [id]: fields } as the bookings look right now, for the API's `expected`. */
+function expectedBookingState(bookings) {
+  var out = {};
+  bookings.forEach(function (b) {
+    var fields = {};
+    UNDO_GUARD_FIELDS.forEach(function (f) { fields[f] = b[f] == null ? null : b[f]; });
+    out[b.id] = fields;
+  });
+  return out;
+}
+
 /**
- * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
- * Applies optimistic clones immediately, recreates contiguous segments on the server,
- * restores any split_after markers, remaps old->new IDs across the undo stack,
- * and reconciles IDs in place.
+ * Undo a delete/shorten. The rows reappear at once and the server puts back the
+ * originals, so ids, owner and split markers are unchanged.
  */
 async function restoreDeletedBookings(snapshots) {
   if (!snapshots || !snapshots.length) return;
-  var ridsMap = Object.create(null);
-  var tempByOldId = Object.create(null);
-  var tempClones = snapshots.map(function (b) {
-    ridsMap[b.resource_id] = true;
-    var clone = Object.assign({}, b, {
-      id: nextTempBookingId(),
-      _optimistic: true
-    });
-    if (b.id != null) tempByOldId[b.id] = clone;
-    return clone;
-  });
-  var affectedRids = Object.keys(ridsMap).map(Number);
-  var tempIds = tempClones.map(function (c) { return c.id; });
+  var ids = snapshots.map(function (b) { return b.id; });
+  var rids = snapshots.map(function (b) { return b.resource_id; });
+  var rows = snapshots.map(function (b) { return Object.assign({}, b, { _optimistic: true }); });
 
-  _allBookings = _allBookings.concat(tempClones);
-  renderScheduleRowsOptimistic(affectedRids, { highlightIds: tempIds });
-
-  // Group by (resource, project, scope, hours, tentative, notes) + contiguous dates
-  var buckets = Object.create(null);
-  snapshots.forEach(function (b) {
-    var key = [
-      b.resource_id,
-      b.project_id,
-      b.project_scope_id != null ? b.project_scope_id : '',
-      parseFloat(b.hours),
-      b.is_tentative ? 1 : 0,
-      b.notes || ''
-    ].join('|');
-    if (!buckets[key]) buckets[key] = [];
-    buckets[key].push(b);
-  });
-
+  _allBookings = _allBookings.concat(rows);
+  renderScheduleRowsOptimistic(rids, { highlightIds: ids });
   try {
-    var splitRestoreJobs = [];
-    var oldToNewMap = Object.create(null);
-    var allMatched = true;
-    var bucketKeys = Object.keys(buckets);
-    for (var bi = 0; bi < bucketKeys.length; bi++) {
-      var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
-        return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
-      });
-      // Partition into contiguous calendar date segments
-      var segs = [];
-      var curSeg = [list[0]];
-      for (var i = 1; i < list.length; i++) {
-        if (addDaysYmd(list[i - 1].date, 1) === list[i].date) {
-          curSeg.push(list[i]);
-        } else {
-          segs.push(curSeg);
-          curSeg = [list[i]];
-        }
-      }
-      segs.push(curSeg);
-
-      for (var si = 0; si < segs.length; si++) {
-        var seg = segs[si];
-        var first = seg[0];
-        var last = seg[seg.length - 1];
-        var res = await api('/api/bookings', {
-          method: 'POST',
-          body: {
-            resource_id: first.resource_id,
-            project_id: first.project_id,
-            project_scope_id: first.project_scope_id || null,
-            date: first.date,
-            end_date: last.date,
-            hours: first.hours,
-            notes: first.notes || '',
-            is_tentative: first.is_tentative ? 1 : 0,
-            force: true
-          }
-        });
-        var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
-        if (newIds.length === seg.length) {
-          for (var j = 0; j < seg.length; j++) {
-            var oldId = seg[j].id;
-            var newId = newIds[j];
-            if (oldId != null) {
-              oldToNewMap[oldId] = newId;
-              if (tempByOldId[oldId]) {
-                tempByOldId[oldId].id = newId;
-                delete tempByOldId[oldId]._optimistic;
-              }
-            }
-            if (seg[j].split_after === 1 || seg[j].split_after === true) {
-              splitRestoreJobs.push(newId);
-            }
-          }
-        } else {
-          allMatched = false;
-        }
-      }
-    }
-
-    for (var sj = 0; sj < splitRestoreJobs.length; sj++) {
-      await api('/api/bookings/' + splitRestoreJobs[sj], {
-        method: 'PUT',
-        body: { split_after: 1 }
-      });
-    }
-
-    remapUndoStackIds(oldToNewMap);
-    if (allMatched) {
-      invalidateScheduleApiCaches();
-      renderScheduleRowsOptimistic(affectedRids);
-    } else {
-      reloadAfterMutation(affectedRids);
-    }
+    await api('/api/bookings/restore', { method: 'POST', body: { ids: ids } });
+    rows.forEach(function (b) { delete b._optimistic; });
+    invalidateScheduleApiCaches();
+    renderScheduleRowsOptimistic(rids);
   } catch (err) {
-    // Rollback temp clones on error
-    var tempSet = Object.create(null);
-    tempIds.forEach(function (tid) { tempSet[tid] = true; });
-    _allBookings = _allBookings.filter(function (b) { return !tempSet[b.id]; });
-    renderScheduleRowsOptimistic(affectedRids);
+    removeBookingsByIds(ids);
+    renderScheduleRowsOptimistic(rids);
     throw err;
   }
 }

@@ -756,6 +756,11 @@ document.addEventListener('click', function (event) {
 // --------------- Modal (Bootstrap 5 实现) ---------------
 // 全局单例：在页面生命周期内复用同一个 Bootstrap Modal 实例
 var _bsModalInstance = null;
+// Bootstrap ignores show()/hide() while the dialog is still fading. Track what
+// was last asked for and settle it once the running transition ends; otherwise
+// closing during the fade-in leaves an empty dialog open over the page.
+var _modalWanted = false;
+var _modalPhase = 'closed'; // closed | opening | open | closing
 var _triggerElement = null; // 记录触发弹窗的元素，关闭时恢复，防止 aria-hidden 的后代保留焦点产生可访问性问题
 
 function _restoreFocus() {
@@ -765,12 +770,22 @@ function _restoreFocus() {
     } catch (e) {}
     _triggerElement = null;
   } else {
-    if (document.activeElement && document.activeElement !== document.body) {
+    // Only drop focus that is still inside the dialog; focus already returned
+    // to the page must stay where it is.
+    var overlay = document.getElementById('modal-overlay');
+    if (overlay && overlay.contains(document.activeElement)) {
       try {
         document.activeElement.blur();
       } catch (e) {}
     }
   }
+}
+
+function _clearModalContent() {
+  var body = document.getElementById('modal-body');
+  var footer = document.getElementById('modal-footer');
+  if (body) body.innerHTML = '';
+  if (footer) footer.innerHTML = '';
 }
 
 function _getModalInstance() {
@@ -789,7 +804,8 @@ function _getModalInstance() {
 }
 
 window.showModal = function showModal(title, bodyHtml, footerHtml) {
-  _triggerElement = document.activeElement; // 记录焦点
+  if (!_modalWanted) _triggerElement = document.activeElement; // 记录焦点
+  _modalWanted = true;
 
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = bodyHtml || '';
@@ -815,26 +831,23 @@ window.showModal = function showModal(title, bodyHtml, footerHtml) {
 };
 
 window.closeModal = function closeModal() {
+  _modalWanted = false;
   var instance = _getModalInstance();
   if (instance) {
-    instance.hide();
+    // While opening, hide() would be ignored: 'shown.bs.modal' closes it instead.
+    if (_modalPhase !== 'opening') {
+      instance.hide(); // releases the focus trap first
+      _restoreFocus();
+    }
   } else {
     var overlay = document.getElementById('modal-overlay');
     if (overlay) {
       overlay.style.display = 'none';
       overlay.classList.remove('show');
     }
+    _restoreFocus();
+    _clearModalContent();
   }
-
-  _restoreFocus(); // 恢复焦点
-
-  // 延迟清除内容（等待 Bootstrap 关闭动画完成）
-  setTimeout(function() {
-    var body = document.getElementById('modal-body');
-    var footer = document.getElementById('modal-footer');
-    if (body) body.innerHTML = '';
-    if (footer) footer.innerHTML = '';
-  }, 300);
 
   // Clear any drag-selection highlights left on the schedule grid
   if (typeof window._clearDragHighlight === 'function') {
@@ -850,12 +863,24 @@ window.closeModal = function closeModal() {
 document.addEventListener('DOMContentLoaded', function() {
   var el = document.getElementById('modal-overlay');
   if (el) {
+    el.addEventListener('show.bs.modal', function() { _modalPhase = 'opening'; });
+    el.addEventListener('shown.bs.modal', function() {
+      _modalPhase = 'open';
+      if (!_modalWanted) window.closeModal();
+    });
+    el.addEventListener('hide.bs.modal', function() {
+      _modalPhase = 'closing';
+      _modalWanted = false; // also reached through Esc, backdrop and the × button
+    });
     el.addEventListener('hidden.bs.modal', function() {
+      _modalPhase = 'closed';
+      if (_modalWanted) {
+        // showModal() ran during the fade-out: its content is already in place
+        _getModalInstance().show();
+        return;
+      }
       _restoreFocus(); // 确保手动通过 Esc、点击外部关闭也恢复焦点
-      var body = document.getElementById('modal-body');
-      var footer = document.getElementById('modal-footer');
-      if (body) body.innerHTML = '';
-      if (footer) footer.innerHTML = '';
+      _clearModalContent();
       if (typeof window._clearDragHighlight === 'function') {
         window._clearDragHighlight();
       }

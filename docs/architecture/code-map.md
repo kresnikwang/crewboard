@@ -32,7 +32,7 @@ module.exports = require('./api/index');
 | `routes/api/clients.js` | 客户 CRUD | 与项目权限联动 |
 | `routes/api/projects.js` | 项目与工作范围 | manager 只可编辑自己负责或协同的项目 |
 | `routes/api/schedule-data.js` | 排班页聚合读取 | 读取资源、排班、休假、节假日 |
-| `routes/api/bookings.js` | 排班 CRUD、冲突检查、审计、通知 | 写入后可能触发 SSE 和 IM 通知 |
+| `routes/api/bookings.js` | 排班 CRUD、范围/批量编辑、删除恢复、冲突检查、审计 | 多行写入必须在同一事务；写入后触发 SSE，通知经 `utils/bookingNotices.js` 合并发送。删除的排程在 `deleted_bookings` 保留 7 天供撤销恢复 |
 | `routes/api/timesheets.js` | 工时填报与查询 | 注意项目/工作范围唯一性 |
 | `routes/api/leave.js` | 请假记录 | 与节假日数据联动 |
 | `routes/api/reports.js` | 利用率、项目和工时报告 | 大范围查询要关注 SQLite 查询成本 |

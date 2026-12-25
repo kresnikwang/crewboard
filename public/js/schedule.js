@@ -293,10 +293,7 @@
     }
   }
 
-  function pushScheduleUndo(label, undoFn, optsOrType) {
-    var opts = (optsOrType && typeof optsOrType === 'object')
-      ? optsOrType
-      : { toastType: typeof optsOrType === 'string' ? optsOrType : 'success' };
+  function pushScheduleUndo(label, undoFn) {
     var ownerKey = currentUndoOwnerKey();
     if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
       _scheduleUndoStack = [];
@@ -309,7 +306,6 @@
     var entry = {
       label: label,
       undoFn: undoFn,
-      remapIds: typeof opts.remapIds === 'function' ? opts.remapIds : null,
       ownerKey: ownerKey,
       done: false,
       toastCtrl: null
@@ -318,7 +314,7 @@
     if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
 
     var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
-    entry.toastCtrl = toast(label, opts.toastType || 'success', {
+    entry.toastCtrl = toast(label, 'success', {
       actionLabel: t('schedule.undo'),
       actionHint: hint,
       duration: 6500,
@@ -328,19 +324,6 @@
     });
     _activeUndoToast = entry.toastCtrl;
     return entry;
-  }
-
-  function remapUndoStackIds(oldToNewMap) {
-    if (!oldToNewMap) return;
-    var keys = Object.keys(oldToNewMap);
-    if (!keys.length) return;
-    for (var i = 0; i < _scheduleUndoStack.length; i++) {
-      var entry = _scheduleUndoStack[i];
-      if (!entry || entry.done) continue;
-      if (typeof entry.remapIds === 'function') {
-        entry.remapIds(oldToNewMap);
-      }
-    }
   }
 
   function undoLastScheduleAction() {
@@ -357,128 +340,40 @@
   }
   window.undoLastScheduleAction = undoLastScheduleAction;
 
+  /** The fields undo compares, so it never overwrites someone else's newer change. */
+  var UNDO_GUARD_FIELDS = ['resource_id', 'project_id', 'project_scope_id', 'date', 'hours', 'is_tentative', 'notes'];
+
+  /** { [id]: fields } as the bookings look right now, for the API's `expected`. */
+  function expectedBookingState(bookings) {
+    var out = {};
+    bookings.forEach(function (b) {
+      var fields = {};
+      UNDO_GUARD_FIELDS.forEach(function (f) { fields[f] = b[f] == null ? null : b[f]; });
+      out[b.id] = fields;
+    });
+    return out;
+  }
+
   /**
-   * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
-   * Applies optimistic clones immediately, recreates contiguous segments on the server,
-   * restores any split_after markers, remaps old->new IDs across the undo stack,
-   * and reconciles IDs in place.
+   * Undo a delete/shorten. The rows reappear at once and the server puts back the
+   * originals, so ids, owner and split markers are unchanged.
    */
   async function restoreDeletedBookings(snapshots) {
     if (!snapshots || !snapshots.length) return;
-    var ridsMap = Object.create(null);
-    var tempByOldId = Object.create(null);
-    var tempClones = snapshots.map(function (b) {
-      ridsMap[b.resource_id] = true;
-      var clone = Object.assign({}, b, {
-        id: nextTempBookingId(),
-        _optimistic: true
-      });
-      if (b.id != null) tempByOldId[b.id] = clone;
-      return clone;
-    });
-    var affectedRids = Object.keys(ridsMap).map(Number);
-    var tempIds = tempClones.map(function (c) { return c.id; });
+    var ids = snapshots.map(function (b) { return b.id; });
+    var rids = snapshots.map(function (b) { return b.resource_id; });
+    var rows = snapshots.map(function (b) { return Object.assign({}, b, { _optimistic: true }); });
 
-    _allBookings = _allBookings.concat(tempClones);
-    renderScheduleRowsOptimistic(affectedRids, { highlightIds: tempIds });
-
-    // Group by (resource, project, scope, hours, tentative, notes) + contiguous dates
-    var buckets = Object.create(null);
-    snapshots.forEach(function (b) {
-      var key = [
-        b.resource_id,
-        b.project_id,
-        b.project_scope_id != null ? b.project_scope_id : '',
-        parseFloat(b.hours),
-        b.is_tentative ? 1 : 0,
-        b.notes || ''
-      ].join('|');
-      if (!buckets[key]) buckets[key] = [];
-      buckets[key].push(b);
-    });
-
+    _allBookings = _allBookings.concat(rows);
+    renderScheduleRowsOptimistic(rids, { highlightIds: ids });
     try {
-      var splitRestoreJobs = [];
-      var oldToNewMap = Object.create(null);
-      var allMatched = true;
-      var bucketKeys = Object.keys(buckets);
-      for (var bi = 0; bi < bucketKeys.length; bi++) {
-        var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
-          return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
-        });
-        // Partition into contiguous calendar date segments
-        var segs = [];
-        var curSeg = [list[0]];
-        for (var i = 1; i < list.length; i++) {
-          if (addDaysYmd(list[i - 1].date, 1) === list[i].date) {
-            curSeg.push(list[i]);
-          } else {
-            segs.push(curSeg);
-            curSeg = [list[i]];
-          }
-        }
-        segs.push(curSeg);
-
-        for (var si = 0; si < segs.length; si++) {
-          var seg = segs[si];
-          var first = seg[0];
-          var last = seg[seg.length - 1];
-          var res = await api('/api/bookings', {
-            method: 'POST',
-            body: {
-              resource_id: first.resource_id,
-              project_id: first.project_id,
-              project_scope_id: first.project_scope_id || null,
-              date: first.date,
-              end_date: last.date,
-              hours: first.hours,
-              notes: first.notes || '',
-              is_tentative: first.is_tentative ? 1 : 0,
-              force: true
-            }
-          });
-          var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
-          if (newIds.length === seg.length) {
-            for (var j = 0; j < seg.length; j++) {
-              var oldId = seg[j].id;
-              var newId = newIds[j];
-              if (oldId != null) {
-                oldToNewMap[oldId] = newId;
-                if (tempByOldId[oldId]) {
-                  tempByOldId[oldId].id = newId;
-                  delete tempByOldId[oldId]._optimistic;
-                }
-              }
-              if (seg[j].split_after === 1 || seg[j].split_after === true) {
-                splitRestoreJobs.push(newId);
-              }
-            }
-          } else {
-            allMatched = false;
-          }
-        }
-      }
-
-      for (var sj = 0; sj < splitRestoreJobs.length; sj++) {
-        await api('/api/bookings/' + splitRestoreJobs[sj], {
-          method: 'PUT',
-          body: { split_after: 1 }
-        });
-      }
-
-      remapUndoStackIds(oldToNewMap);
-      if (allMatched) {
-        invalidateScheduleApiCaches();
-        renderScheduleRowsOptimistic(affectedRids);
-      } else {
-        reloadAfterMutation(affectedRids);
-      }
+      await api('/api/bookings/restore', { method: 'POST', body: { ids: ids } });
+      rows.forEach(function (b) { delete b._optimistic; });
+      invalidateScheduleApiCaches();
+      renderScheduleRowsOptimistic(rids);
     } catch (err) {
-      // Rollback temp clones on error
-      var tempSet = Object.create(null);
-      tempIds.forEach(function (tid) { tempSet[tid] = true; });
-      _allBookings = _allBookings.filter(function (b) { return !tempSet[b.id]; });
-      renderScheduleRowsOptimistic(affectedRids);
+      removeBookingsByIds(ids);
+      renderScheduleRowsOptimistic(rids);
       throw err;
     }
   }
@@ -1187,28 +1082,6 @@
   }
 
   /* --------------------------------------------------
-     Get span group for a booking: returns array of bookings
-     that form a continuous span with same (project_id, hours, is_tentative)
-     Respects visual split markers (span-e ends a group)
-     Only returns multi-day groups (null for solo bookings) — used by edit modal.
-     -------------------------------------------------- */
-  function getSpanGroup(bookingId, bMap, days) {
-    var target = _bookingById[bookingId] || _allBookings.find(function (b) { return b.id === bookingId; });
-    if (!target) return null;
-
-    var group = findBookingSpanSegment(target);
-    if (!group || group.length <= 1) return null;
-
-    // Optionally restrict to bookings visible in current view (edit modal context)
-    if (days && days.length) {
-      var dateFmts = days.map(fmt);
-      group = group.filter(function (b) { return dateFmts.indexOf(b.date) >= 0; });
-      if (group.length <= 1) return null;
-    }
-    return group;
-  }
-
-  /* --------------------------------------------------
      Single resource row
      -------------------------------------------------- */
   function buildResourceRow(r, days, bMap, lMap, util) {
@@ -1407,23 +1280,18 @@
 
     if (realIds.length > 0) {
       var idsToUndo = realIds.slice();
+      var expected = realIds.length === tempBookings.length ? expectedBookingState(tempBookings) : undefined;
       pushScheduleUndo(undoLabel, async function () {
         var snap = _allBookings.filter(function (b) { return idsToUndo.indexOf(b.id) >= 0; });
         removeBookingsByIds(idsToUndo);
         renderScheduleRowsOptimistic(rid);
         try {
-          await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo } });
+          await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo, expected: expected } });
           invalidateScheduleApiCaches();
         } catch (err) {
           if (snap.length) _allBookings = _allBookings.concat(snap);
           renderScheduleRowsOptimistic(rid);
           throw err;
-        }
-      }, {
-        remapIds: function (idMap) {
-          for (var i = 0; i < idsToUndo.length; i++) {
-            if (idMap[idsToUndo[i]] != null) idsToUndo[i] = idMap[idsToUndo[i]];
-          }
         }
       });
     } else {
@@ -2404,7 +2272,11 @@
           pushScheduleUndo(label, async function () {
             applyLocalMove(-appliedDelta, origRid);
             renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
-            var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true };
+            var expected = {};
+            moveIds.forEach(function (id) {
+              expected[id] = { date: addDaysYmd(origSnapshots[id].date, appliedDelta), resource_id: targetRid };
+            });
+            var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true, expected: expected };
             if (isReassign) undoBody.target_resource_id = origRid;
             try {
               await api('/api/bookings/shift', { method: 'POST', body: undoBody });
@@ -2413,18 +2285,6 @@
               applyLocalMove(appliedDelta, targetRid);
               renderScheduleRowsOptimistic(affectedRids);
               throw err;
-            }
-          }, {
-            remapIds: function (idMap) {
-              for (var i = 0; i < moveIds.length; i++) {
-                var oldId = moveIds[i];
-                if (idMap[oldId] != null) {
-                  var newId = idMap[oldId];
-                  moveIds[i] = newId;
-                  delete movingIds[oldId];
-                  movingIds[newId] = true;
-                }
-              }
             }
           });
         })
@@ -3415,126 +3275,6 @@
     updateBookingTotal();
   }
 
-  /* --------------------------------------------------
-     Batch edit modal for continuous span bookings
-     -------------------------------------------------- */
-  async function showBatchEditModal(bookingIds) {
-    var groupBookings = _allBookings.filter(function (b) {
-      return bookingIds.indexOf(b.id) >= 0;
-    }).sort(function (a, b) { return a.date.localeCompare(b.date); });
-    if (groupBookings.length === 0) return;
-
-    var first = groupBookings[0];
-    var last = groupBookings[groupBookings.length - 1];
-    var resource = (state.resources || []).find(function (r) { return r.id === first.resource_id; });
-    var resName = resource ? resource.name : '';
-
-    var body =
-      '<div class="bk-batch-info">' +
-        '<div class="bk-batch-row"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="7" r="3" stroke="currentColor" stroke-width="1.5"/><path d="M3 18c0-3.3 2.7-6 7-6s7 2.7 7 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-          '<div class="bk-batch-label">' + t('schedule.resource') + '</div><div class="bk-batch-value">' + esc(resName) + '</div></div>' +
-        '<div class="bk-batch-row"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><rect x="2" y="3" width="16" height="14" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M2 7h16M6 1v4M14 1v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-          '<div class="bk-batch-label">' + t('schedule.date_range') + '</div><div class="bk-batch-value">' + first.date + ' ~ ' + last.date + '</div>' +
-          '<span class="bk-batch-days">(' + groupBookings.length + ' ' + t('schedule.days') + ')</span></div>' +
-        '<div class="bk-batch-row"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><path d="M4 4h12M4 8h12M4 12h8M4 16h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-          '<div class="bk-batch-label">' + t('schedule.project') + '</div><div class="bk-batch-value">' + esc(first.project_name || '') + '</div></div>' +
-      '</div>' +
-      '<div class="bk-separator"></div>' +
-      '<div class="bk-field"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M10 7v3l2 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-        '<div class="bk-field-body"><div class="bk-field-label">' + t('schedule.hours_per_day') + '</div>' +
-          '<div class="bk-time-inputs">' +
-            '<input type="number" id="batch-hours" class="text-input form-control" value="' + first.hours + '" min="0.5" max="24" step="0.5" style="width:100px;text-align:center">' +
-          '</div></div></div>' +
-      '<div class="bk-field" style="margin-top:12px">' +
-        '<label class="bk-toggle"><input type="checkbox" id="batch-tentative"' + (first.is_tentative ? ' checked' : '') + '><span class="bk-toggle-track"></span><span class="bk-toggle-label">' + t('schedule.tentative') + '</span></label>' +
-      '</div>' +
-      '<div class="bk-separator"></div>' +
-      '<div class="bk-field"><svg class="bk-field-icon" viewBox="0 0 20 20" fill="none"><path d="M4 4h12M4 8h12M4 12h8M4 16h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>' +
-        '<div class="bk-field-body"><div class="bk-field-label">' + t('common.notes') + '</div>' +
-          '<textarea id="batch-notes" class="text-input form-control" rows="2" style="resize:vertical" placeholder="' + t('schedule.optional_notes') + '">' + esc(first.notes || '') + '</textarea>' +
-        '</div></div>' +
-      buildCreatedByField(first.created_by_name, first.created_at, first.created_by_avatar) +
-      '<div class="bk-batch-preview" id="batch-preview">' +
-        '<div class="bk-batch-preview-title">' + t('schedule.preview_changes') + '</div>' +
-        '<div class="bk-batch-preview-list">' + groupBookings.map(function (b) {
-          return '<div class="bk-batch-preview-item">' +
-            '<span class="bk-batch-date">' + b.date.slice(5) + '</span>' +
-            '<span class="bk-batch-old">' + b.hours + 'h</span>' +
-            '<span class="bk-batch-arrow">→</span>' +
-            '<span class="bk-batch-new" id="preview-' + b.id + '">' + first.hours + 'h</span>' +
-            '</div>';
-        }).join('') + '</div></div>';
-
-    var footer =
-      '<button class="btn btn-danger bk-footer-left" onclick="window.deleteBatchBooking([' + bookingIds.join(',') + '])">' + t('schedule.delete_all') + '</button>' +
-      '<button class="btn btn-outline" onclick="closeModal()">' + t('common.cancel') + '</button>' +
-      '<button class="btn btn-primary" onclick="window.saveBatchBooking([' + bookingIds.join(',') + '])">' + t('schedule.save_all') + '</button>';
-
-    showModal(t('schedule.batch_edit') + ' (' + groupBookings.length + ' ' + t('schedule.days') + ')', body, footer);
-    document.getElementById('modal').classList.add('bk-modal');
-
-    // Live preview: update hours in preview when input changes
-    var hoursInput = document.getElementById('batch-hours');
-    function updatePreview() {
-      var total = parseFloat(hoursInput.value) || 0;
-      groupBookings.forEach(function (b) {
-        var el = document.getElementById('preview-' + b.id);
-        if (el) el.textContent = total + 'h';
-      });
-    }
-    hoursInput.addEventListener('input', updatePreview);
-  }
-
-  /* ---- Batch save ---- */
-  window.saveBatchBooking = async function (bookingIds) {
-    var totalH = parseFloat(document.getElementById('batch-hours').value) || 0;
-    var tentative = document.getElementById('batch-tentative').checked;
-    var notes = document.getElementById('batch-notes').value;
-
-    if (totalH <= 0) { toast(t('schedule.invalid_hours'), 'error'); return; }
-
-    try {
-      var promises = bookingIds.map(function (id) {
-        var b = _allBookings.find(function (x) { return x.id === id; });
-        if (!b) return Promise.resolve();
-        return api('/api/bookings/' + id, {
-          method: 'PUT',
-          body: {
-            resource_id: b.resource_id,
-            project_id: b.project_id,
-            date: b.date,
-            hours: totalH,
-            is_tentative: tentative,
-            notes: notes
-          }
-        });
-      });
-      await Promise.all(promises.filter(Boolean));
-      var brSample = _allBookings.find(function (x) { return bookingIds.indexOf(x.id) >= 0; });
-      document.getElementById('modal').classList.remove('bk-modal');
-      closeModal();
-      toast(t('schedule.batch_updated'), 'success');
-      reloadAfterMutation(brSample ? brSample.resource_id : null);
-    } catch (err) {
-      toast(err.message || t('common.update_failed'), 'error');
-    }
-  };
-
-  /* ---- Batch delete ---- */
-  window.deleteBatchBooking = async function (bookingIds) {
-    if (!confirm(t('schedule.confirm_delete_batch'))) return;
-    try {
-      var sample = _allBookings.find(function (b) { return bookingIds.indexOf(b.id) >= 0; });
-      await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: bookingIds } });
-      document.getElementById('modal').classList.remove('bk-modal');
-      closeModal();
-      toast(t('schedule.batch_deleted'), 'success');
-      reloadAfterMutation(sample ? sample.resource_id : null);
-    } catch (err) {
-      toast(err.message || t('common.delete_failed'), 'error');
-    }
-  };
-
   /* ---- Modal tabs HTML ---- */
   function buildModalTabs(bookingId) {
     if (bookingId) return ''; /* no tabs when editing */
@@ -4499,6 +4239,37 @@
 
 
   /* schedule/06-actions.js — part of schedule module (bundled into schedule.js) */
+  function resourceIdsOfBookings(ids) {
+    return _allBookings
+      .filter(function (b) { return ids.indexOf(b.id) >= 0; })
+      .map(function (b) { return b.resource_id; });
+  }
+
+  /**
+   * Save an edit that moves a booking to other dates or stretches it over a range.
+   * One request: the server changes everything or nothing. When some of the dates
+   * are leave, ask before skipping them. Resolves false if the user cancels.
+   */
+  async function saveBookingRange(id, body) {
+    var url = '/api/bookings/' + id + '/range';
+    var result;
+    try {
+      result = await api(url, { method: 'PUT', body: body });
+    } catch (err) {
+      if (err.code !== 'booking_conflict') throw err;
+      var leaveDates = ((err.body && err.body.conflicts) || []).map(function (c) { return c.date; });
+      if (!window.confirm(
+        t('schedule.dates_have_leave') + leaveDates.slice(0, 5).join(', ') + (leaveDates.length > 5 ? ' ...' : '') +
+        '\n\n' + t('schedule.skip_holidays_confirm')
+      )) return false;
+      result = await api(url, { method: 'PUT', body: Object.assign({}, body, { skip_leave: true }) });
+    }
+    window.toastBookingOverload(result);
+    var already = (result.skipped && result.skipped.duplicate) || [];
+    if (already.length) toast(t('schedule.dates_already_booked', { dates: already.map(shortYmd).join(', ') }), 'info');
+    return true;
+  }
+
   window.saveBooking = async function (id) {
     var totalH = parseFloat(document.getElementById('bk-hours').value) || 0;
 
@@ -4523,138 +4294,58 @@
       if (hoursRounded <= 0) { toast(t('schedule.invalid_hours'), 'error'); return; }
       try {
         var spanIds = _editSpanContext.ids;
-        var promises = spanIds.map(function (bid) {
-          var b = _allBookings.find(function (x) { return x.id === bid; });
-          if (!b) return Promise.resolve();
-          return (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, {
-            method: 'PUT',
-            body: {
+        var batchRids = resourceIds.concat(resourceIdsOfBookings(spanIds));
+        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/batch-update', {
+          method: 'POST',
+          body: {
+            ids: spanIds,
+            changes: {
               resource_id: resourceIds[0],
               project_id: projectId,
               project_scope_id: projectScopeId,
-              date: b.date,
               hours: hoursRounded,
               is_tentative: isTentative,
               notes: notesVal
             }
-          });
+          }
         });
-        await Promise.all(promises.filter(Boolean));
-        var batchRid = resourceIds[0];
         _editSpanContext = null;
         document.getElementById('modal').classList.remove('bk-modal');
         closeModal();
         toast(t('schedule.batch_updated'), 'success');
-        reloadAfterMutation(batchRid);
+        reloadAfterMutation(batchRids);
       } catch (err) {
         toast(err.message || t('common.update_failed'), 'error');
       }
       return;
     }
 
+    var affectedRids = resourceIds.slice();
     try {
       if (id) {
-        /* editing existing booking — check if date range changed */
         var startDateVal = document.getElementById('bk-date-start').value;
         var endDateVal   = document.getElementById('bk-date-end').value || startDateVal;
-        var origBooking  = _allBookings.find(function (b) { return b.id === id; });
-        var origDate     = origBooking ? origBooking.date : startDateVal;
+        if (!window.validateFields([
+          { id: 'bk-date-end', valid: startDateVal && endDateVal >= startDateVal, message: t('schedule.end_before_start') }
+        ])) return;
+        // The person may have changed too, so refresh both rows afterwards
+        affectedRids = affectedRids.concat(resourceIdsOfBookings([id]));
 
-        // origBooking is always a single-day record (no end_date column in DB).
-        // dateChanged if the user moved start OR expanded to a multi-day range.
-        var dateChanged = startDateVal !== origDate || endDateVal !== origDate;
-
-        if (!dateChanged) {
-          /* simple update — just update this booking */
-          var data = {
-            resource_id: resourceIds[0],
-            project_id: projectId,
-            project_scope_id: projectScopeId,
-            date: startDateVal,
-            hours: hoursRounded,
-            is_tentative: isTentative,
-            notes: notesVal
-          };
+        var origBooking = _allBookings.find(function (b) { return b.id === id; });
+        var origDate    = origBooking ? origBooking.date : startDateVal;
+        var data = {
+          resource_id: resourceIds[0],
+          project_id: projectId,
+          project_scope_id: projectScopeId,
+          date: startDateVal,
+          hours: hoursRounded,
+          is_tentative: isTentative,
+          notes: notesVal
+        };
+        if (startDateVal === origDate && endDateVal === origDate) {
           await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + id, { method: 'PUT', body: data });
-        } else {
-          /* date range changed — delete old and create new range */
-          await api('/api/bookings/' + id, { method: 'DELETE' });
-
-          /* --- Leave conflict check (same as new booking) --- */
-          var lMap = {};
-          if (window._allLeave) {
-            window._allLeave.forEach(function (l) {
-              var k = l.resource_id + '_' + l.date;
-              lMap[k] = true;
-            });
-          }
-
-          var rangeDates = [];
-          var dCursor = new Date(startDateVal);
-          var dEnd    = new Date(endDateVal);
-          while (dCursor <= dEnd) {
-            rangeDates.push(dCursor.toISOString().split('T')[0]);
-            dCursor.setDate(dCursor.getDate() + 1);
-          }
-
-          // Filter out leave dates AND existing booking dates
-          var existingBookingMap = {};
-          _allBookings.forEach(function (b) {
-            if (b.resource_id === resourceIds[0] && b.project_id === projectId) {
-              existingBookingMap[b.date] = true;
-            }
-          });
-
-          var validDates = rangeDates.filter(function (d) {
-            return !lMap[resourceIds[0] + '_' + d] && !existingBookingMap[d];
-          });
-
-          if (validDates.length === 0) {
-            toast(t('schedule.all_dates_have_leave'), 'error');
-            reloadAfterMutation();
-            return;
-          }
-
-          // Warn if some dates were skipped due to existing bookings
-          var skippedDates = rangeDates.filter(function (d) {
-            return !lMap[resourceIds[0] + '_' + d] && existingBookingMap[d];
-          });
-          if (skippedDates.length > 0) {
-            console.log('Skipped ' + skippedDates.length + ' dates with existing bookings:', skippedDates);
-          }
-
-          /* Group into contiguous segments */
-          var segments = [];
-          var seg = [validDates[0]];
-          for (var vi = 1; vi < validDates.length; vi++) {
-            var prev = new Date(validDates[vi - 1]);
-            var curr = new Date(validDates[vi]);
-            var diff = (curr - prev) / 86400000;
-            if (diff === 1) {
-              seg.push(validDates[vi]);
-            } else {
-              segments.push(seg);
-              seg = [validDates[vi]];
-            }
-          }
-          segments.push(seg);
-
-          var createPromises = segments.map(function (s) {
-            return (window.apiBookingWithConflictConfirm || api)('/api/bookings', {
-              method: 'POST',
-              body: {
-                resource_id: resourceIds[0],
-                project_id: projectId,
-                project_scope_id: projectScopeId,
-                date: s[0],
-                end_date: s[s.length - 1],
-                hours: Math.round(totalH * 10) / 10,
-                is_tentative: document.getElementById('bk-tentative').checked,
-                notes: document.getElementById('bk-notes').value
-              }
-            });
-          });
-          await Promise.all(createPromises);
+        } else if (!(await saveBookingRange(id, Object.assign(data, { end_date: endDateVal })))) {
+          return; // cancelled: nothing changed, keep the dialog open
         }
       } else {
         /* Create — supports continuous range OR multi-pick (non-contiguous) dates */
@@ -4738,7 +4429,7 @@
       document.getElementById('modal').classList.remove('bk-modal');
       closeModal();
       toast(id ? t('schedule.booking_updated') : t('schedule.booking_created'), 'success');
-      reloadAfterMutation(resourceIds);
+      reloadAfterMutation(affectedRids);
     } catch (err) {
       toast(err.message || t('schedule.update_failed'), 'error');
     }
@@ -4942,17 +4633,13 @@
         try {
           await api('/api/bookings/' + clickedId, {
             method: 'PUT',
-            body: { split_after: prevSplitVal }
+            body: { split_after: prevSplitVal, expected: { split_after: 1 } }
           });
           invalidateScheduleApiCaches();
         } catch (err) {
           if (cur) cur.split_after = 1;
           renderScheduleRowsOptimistic(splitRid);
           throw err;
-        }
-      }, {
-        remapIds: function (idMap) {
-          if (idMap[clickedId] != null) clickedId = idMap[clickedId];
         }
       });
     }).catch(function (err) {
@@ -4962,33 +4649,6 @@
       toast(t('schedule.split_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
     });
   };
-
-  /* Update split handles after re-split based on new span structures */
-  function updateSplitHandlesAfterReSplit(leftIds, rightIds) {
-    // Helper to update handles for a group
-    function updateGroupHandles(ids) {
-      ids.forEach(function (id, i) {
-        var block = document.querySelector('.booking-block[data-booking-id="' + id + '"], .m-booking[data-booking-id="' + id + '"]');
-        if (!block) return;
-        
-        // Remove existing split handle
-        var existing = block.querySelector('.split-handle');
-        if (existing) existing.remove();
-        
-        // Add split handle if not the last block of the group
-        if (ids.length > 1 && i < ids.length - 1) {
-          var splitHandle = document.createElement('div');
-          splitHandle.className = 'split-handle';
-          splitHandle.dataset.bookingId = id;
-          splitHandle.title = t('schedule.split_booking');
-          // Clicks are handled by capture-phase delegation on #schedule-grid
-          block.appendChild(splitHandle);
-        }
-      });
-    }
-    updateGroupHandles(leftIds);
-    updateGroupHandles(rightIds);
-  }
 
   window.deleteBooking = async function (id) {
     var editRange = typeof getEditRangeMode === 'function' ? getEditRangeMode() : 'day';
@@ -5984,71 +5644,38 @@
       lastTriggerEl = null;
     }
 
+    /** Change a few fields of one booking at once, sending only those fields. */
     async function quickUpdateBookingField(booking, patch, undoLabel) {
       var rid = booking.resource_id;
       var bid = booking.id;
-      var prev = {
-        hours: booking.hours,
-        is_tentative: booking.is_tentative
-      };
-      var nextHours = patch.hours !== undefined ? patch.hours : booking.hours;
-      var nextTentative = patch.is_tentative !== undefined ? patch.is_tentative : !!booking.is_tentative;
+      var prev = {};
+      Object.keys(patch).forEach(function (field) { prev[field] = booking[field]; });
 
-      // Optimistic apply
-      booking.hours = nextHours;
-      booking.is_tentative = nextTentative ? 1 : 0;
-      renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+      function applyLocal(values, highlight) {
+        var cur = lookupBookingById(bid);
+        if (cur) Object.assign(cur, values);
+        renderScheduleRowsOptimistic(rid, highlight ? { highlightIds: [bid] } : null);
+      }
 
-      var body = {
-        resource_id: booking.resource_id,
-        project_id: booking.project_id,
-        project_scope_id: booking.project_scope_id || null,
-        date: booking.date,
-        hours: nextHours,
-        is_tentative: nextTentative,
-        notes: booking.notes || ''
-      };
-
+      applyLocal(patch, true);
       try {
-        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, {
-          method: 'PUT',
-          body: body
-        });
+        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, { method: 'PUT', body: patch });
         invalidateScheduleApiCaches();
         pushScheduleUndo(undoLabel, async function () {
-          var cur = lookupBookingById(bid);
-          if (cur) {
-            cur.hours = prev.hours;
-            cur.is_tentative = prev.is_tentative ? 1 : 0;
-          }
-          renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+          applyLocal(prev, true);
           try {
             await api('/api/bookings/' + bid, {
               method: 'PUT',
-              body: Object.assign({}, body, {
-                hours: prev.hours,
-                is_tentative: !!prev.is_tentative,
-                force: true
-              })
+              body: Object.assign({}, prev, { expected: patch, force: true })
             });
             invalidateScheduleApiCaches();
           } catch (err) {
-            if (cur) {
-              cur.hours = nextHours;
-              cur.is_tentative = nextTentative ? 1 : 0;
-            }
-            renderScheduleRowsOptimistic(rid);
+            applyLocal(patch);
             throw err;
-          }
-        }, {
-          remapIds: function (idMap) {
-            if (idMap[bid] != null) bid = idMap[bid];
           }
         });
       } catch (err) {
-        booking.hours = prev.hours;
-        booking.is_tentative = prev.is_tentative;
-        renderScheduleRowsOptimistic(rid);
+        applyLocal(prev);
         toast(t('schedule.update_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
       }
     }
@@ -6185,7 +5812,7 @@
         tentBtn.textContent = booking.is_tentative ? t('schedule.ctx_confirm') : t('schedule.ctx_tentative');
         tentBtn.addEventListener('click', function () {
           close(false);
-          var nextTent = !booking.is_tentative;
+          var nextTent = booking.is_tentative ? 0 : 1;
           quickUpdateBookingField(
             booking,
             { is_tentative: nextTent },

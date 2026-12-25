@@ -697,28 +697,6 @@ function findBookingSpanSegment(booking) {
 }
 
 /* --------------------------------------------------
-   Get span group for a booking: returns array of bookings
-   that form a continuous span with same (project_id, hours, is_tentative)
-   Respects visual split markers (span-e ends a group)
-   Only returns multi-day groups (null for solo bookings) — used by edit modal.
-   -------------------------------------------------- */
-function getSpanGroup(bookingId, bMap, days) {
-  var target = _bookingById[bookingId] || _allBookings.find(function (b) { return b.id === bookingId; });
-  if (!target) return null;
-
-  var group = findBookingSpanSegment(target);
-  if (!group || group.length <= 1) return null;
-
-  // Optionally restrict to bookings visible in current view (edit modal context)
-  if (days && days.length) {
-    var dateFmts = days.map(fmt);
-    group = group.filter(function (b) { return dateFmts.indexOf(b.date) >= 0; });
-    if (group.length <= 1) return null;
-  }
-  return group;
-}
-
-/* --------------------------------------------------
    Single resource row
    -------------------------------------------------- */
 function buildResourceRow(r, days, bMap, lMap, util) {

@@ -401,71 +401,38 @@ var bookingContextMenu = (function () {
     lastTriggerEl = null;
   }
 
+  /** Change a few fields of one booking at once, sending only those fields. */
   async function quickUpdateBookingField(booking, patch, undoLabel) {
     var rid = booking.resource_id;
     var bid = booking.id;
-    var prev = {
-      hours: booking.hours,
-      is_tentative: booking.is_tentative
-    };
-    var nextHours = patch.hours !== undefined ? patch.hours : booking.hours;
-    var nextTentative = patch.is_tentative !== undefined ? patch.is_tentative : !!booking.is_tentative;
+    var prev = {};
+    Object.keys(patch).forEach(function (field) { prev[field] = booking[field]; });
 
-    // Optimistic apply
-    booking.hours = nextHours;
-    booking.is_tentative = nextTentative ? 1 : 0;
-    renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+    function applyLocal(values, highlight) {
+      var cur = lookupBookingById(bid);
+      if (cur) Object.assign(cur, values);
+      renderScheduleRowsOptimistic(rid, highlight ? { highlightIds: [bid] } : null);
+    }
 
-    var body = {
-      resource_id: booking.resource_id,
-      project_id: booking.project_id,
-      project_scope_id: booking.project_scope_id || null,
-      date: booking.date,
-      hours: nextHours,
-      is_tentative: nextTentative,
-      notes: booking.notes || ''
-    };
-
+    applyLocal(patch, true);
     try {
-      await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, {
-        method: 'PUT',
-        body: body
-      });
+      await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, { method: 'PUT', body: patch });
       invalidateScheduleApiCaches();
       pushScheduleUndo(undoLabel, async function () {
-        var cur = lookupBookingById(bid);
-        if (cur) {
-          cur.hours = prev.hours;
-          cur.is_tentative = prev.is_tentative ? 1 : 0;
-        }
-        renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+        applyLocal(prev, true);
         try {
           await api('/api/bookings/' + bid, {
             method: 'PUT',
-            body: Object.assign({}, body, {
-              hours: prev.hours,
-              is_tentative: !!prev.is_tentative,
-              force: true
-            })
+            body: Object.assign({}, prev, { expected: patch, force: true })
           });
           invalidateScheduleApiCaches();
         } catch (err) {
-          if (cur) {
-            cur.hours = nextHours;
-            cur.is_tentative = nextTentative ? 1 : 0;
-          }
-          renderScheduleRowsOptimistic(rid);
+          applyLocal(patch);
           throw err;
-        }
-      }, {
-        remapIds: function (idMap) {
-          if (idMap[bid] != null) bid = idMap[bid];
         }
       });
     } catch (err) {
-      booking.hours = prev.hours;
-      booking.is_tentative = prev.is_tentative;
-      renderScheduleRowsOptimistic(rid);
+      applyLocal(prev);
       toast(t('schedule.update_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
     }
   }
@@ -602,7 +569,7 @@ var bookingContextMenu = (function () {
       tentBtn.textContent = booking.is_tentative ? t('schedule.ctx_confirm') : t('schedule.ctx_tentative');
       tentBtn.addEventListener('click', function () {
         close(false);
-        var nextTent = !booking.is_tentative;
+        var nextTent = booking.is_tentative ? 0 : 1;
         quickUpdateBookingField(
           booking,
           { is_tentative: nextTent },

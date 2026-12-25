@@ -75,23 +75,18 @@ function reconcileOptimisticExtend(rid, tempBookings, res, undoLabel) {
 
   if (realIds.length > 0) {
     var idsToUndo = realIds.slice();
+    var expected = realIds.length === tempBookings.length ? expectedBookingState(tempBookings) : undefined;
     pushScheduleUndo(undoLabel, async function () {
       var snap = _allBookings.filter(function (b) { return idsToUndo.indexOf(b.id) >= 0; });
       removeBookingsByIds(idsToUndo);
       renderScheduleRowsOptimistic(rid);
       try {
-        await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo } });
+        await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo, expected: expected } });
         invalidateScheduleApiCaches();
       } catch (err) {
         if (snap.length) _allBookings = _allBookings.concat(snap);
         renderScheduleRowsOptimistic(rid);
         throw err;
-      }
-    }, {
-      remapIds: function (idMap) {
-        for (var i = 0; i < idsToUndo.length; i++) {
-          if (idMap[idsToUndo[i]] != null) idsToUndo[i] = idMap[idsToUndo[i]];
-        }
       }
     });
   } else {
@@ -1072,7 +1067,11 @@ function initMoveBooking(blockElement, booking, startEvent) {
         pushScheduleUndo(label, async function () {
           applyLocalMove(-appliedDelta, origRid);
           renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
-          var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true };
+          var expected = {};
+          moveIds.forEach(function (id) {
+            expected[id] = { date: addDaysYmd(origSnapshots[id].date, appliedDelta), resource_id: targetRid };
+          });
+          var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true, expected: expected };
           if (isReassign) undoBody.target_resource_id = origRid;
           try {
             await api('/api/bookings/shift', { method: 'POST', body: undoBody });
@@ -1081,18 +1080,6 @@ function initMoveBooking(blockElement, booking, startEvent) {
             applyLocalMove(appliedDelta, targetRid);
             renderScheduleRowsOptimistic(affectedRids);
             throw err;
-          }
-        }, {
-          remapIds: function (idMap) {
-            for (var i = 0; i < moveIds.length; i++) {
-              var oldId = moveIds[i];
-              if (idMap[oldId] != null) {
-                var newId = idMap[oldId];
-                moveIds[i] = newId;
-                delete movingIds[oldId];
-                movingIds[newId] = true;
-              }
-            }
           }
         });
       })
