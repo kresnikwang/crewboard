@@ -20,7 +20,8 @@
 /* === INPUTS === */
 .select-input, .date-input, .text-input {
   padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px;
-  font-size: 13px; font-family: var(--font); background: var(--surface); color: var(--text);
+  font-size: 13px; font-family: var(--font); color: var(--text);
+  background-color: var(--surface); /* the shorthand would remove the arrow of selects */
   outline: none; transition: border-color .15s var(--ease-out), box-shadow .15s var(--ease-out), background-color .15s var(--ease-out);
 }
 .select-input:focus, .date-input:focus, .text-input:focus { border-color: var(--primary); box-shadow: var(--focus-ring); }
@@ -37,6 +38,17 @@
    .modal-body, .modal-footer, .btn-close, backdrop, ESC key, focus trap.
 */
 
+/* Yes/no questions: native <dialog>, opened by confirmDialog() in core.js */
+.confirm-dialog {
+  margin: auto; /* the reset in base.css removes the browser's centering */
+  width: min(420px, calc(100vw - 32px)); max-height: min(80dvh, 560px); padding: 20px;
+  border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-lg);
+  background: var(--surface); color: var(--text); overscroll-behavior: contain;
+}
+.confirm-dialog::backdrop { background: rgba(0, 0, 0, .4); overflow: hidden; overscroll-behavior: contain; }
+.confirm-dialog h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.confirm-dialog p { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--text-secondary); white-space: pre-line; overflow-wrap: anywhere; }
+.confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
 
 /* Color dot for project */
 .color-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }

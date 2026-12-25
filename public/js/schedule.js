@@ -3955,6 +3955,14 @@
    * One request: the server changes everything or nothing. When some of the dates
    * are leave, ask before skipping them. Resolves false if the user cancels.
    */
+  function confirmSkipLeave(dates) {
+    return window.confirmDialog({
+      title: t('schedule.skip_leave_title'),
+      body: t('schedule.skip_leave_body', { dates: dates.slice(0, 5).join(', ') + (dates.length > 5 ? ' …' : '') }),
+      confirmLabel: t('schedule.skip_leave_ok')
+    });
+  }
+
   async function saveBookingRange(id, body) {
     var url = '/api/bookings/' + id + '/range';
     var result;
@@ -3963,10 +3971,7 @@
     } catch (err) {
       if (err.code !== 'booking_conflict') throw err;
       var leaveDates = ((err.body && err.body.conflicts) || []).map(function (c) { return c.date; });
-      if (!window.confirm(
-        t('schedule.dates_have_leave') + leaveDates.slice(0, 5).join(', ') + (leaveDates.length > 5 ? ' ...' : '') +
-        '\n\n' + t('schedule.skip_holidays_confirm')
-      )) return false;
+      if (!(await confirmSkipLeave(leaveDates))) return false;
       result = await api(url, { method: 'PUT', body: Object.assign({}, body, { skip_leave: true }) });
     }
     window.toastBookingOverload(result);
@@ -4082,13 +4087,7 @@
         if (conflictInfo.length > 0) {
           var conflictDates = {};
           conflictInfo.forEach(function (c) { conflictDates[c.date] = true; });
-          var dateList = Object.keys(conflictDates).sort().slice(0, 5).join(', ');
-          if (Object.keys(conflictDates).length > 5) dateList += ' ...';
-          var skipConfirmed = window.confirm(
-            t('schedule.dates_have_leave') + dateList + '\n\n' +
-            t('schedule.skip_holidays_confirm')
-          );
-          if (!skipConfirmed) return;
+          if (!(await confirmSkipLeave(Object.keys(conflictDates).sort()))) return;
           skipLeave = true;
         }
 
@@ -4199,7 +4198,11 @@
       return;
     }
 
-    var confirmed = window.confirm(t('schedule.book_holidays_confirm_prompt', { start: startDate, end: endDate }));
+    var confirmed = await window.confirmDialog({
+      title: t('schedule.book_holidays_confirm_title'),
+      body: t('schedule.book_holidays_confirm_prompt', { start: startDate, end: endDate }),
+      confirmLabel: t('schedule.book_holidays_confirm_ok')
+    });
     if (!confirmed) return;
 
     try {
@@ -4317,12 +4320,12 @@
     });
   };
 
+  // No question first: the toast offers undo, and so does ⌘Z / Ctrl+Z
   window.deleteBooking = async function (id) {
     var editRange = typeof getEditRangeMode === 'function' ? getEditRangeMode() : 'day';
     var deleteAll = editRange === 'all' && _editSpanContext && _editSpanContext.ids && _editSpanContext.ids.length > 1;
 
     if (deleteAll) {
-      if (!confirm(t('schedule.confirm_delete_batch'))) return;
       var batchIds = _editSpanContext.ids.slice();
       var batchSnaps = _allBookings
         .filter(function (b) { return batchIds.indexOf(b.id) >= 0; })
@@ -4358,7 +4361,6 @@
       return;
     }
 
-    if (!confirm(t('schedule.confirm_delete_booking'))) return;
     var delOne = _allBookings.find(function (b) { return b.id === id; });
     var delOneSnap = delOne ? Object.assign({}, delOne) : null;
     var delOneRid = delOneSnap ? delOneSnap.resource_id : null;
@@ -4489,7 +4491,7 @@
   };
 
   window._deleteLeave = async function (id) {
-    if (!confirm(t('schedule.confirm_delete_leave'))) return;
+    if (!(await window.confirmDialog({ title: t('schedule.confirm_delete_leave'), confirmLabel: t('common.delete'), danger: true }))) return;
     try {
       var leaveRow = _allLeave.find(function (l) { return l.id === id; });
       var lrid = leaveRow ? leaveRow.resource_id : null;
@@ -4686,6 +4688,7 @@
 
   /** True when a Bootstrap (or fallback) modal is open. */
   function isModalOpen() {
+    if (document.querySelector('.confirm-dialog[open]')) return true;
     var el = document.getElementById('modal-overlay');
     if (!el) return false;
     return el.classList.contains('show') || el.classList.contains('showing') ||

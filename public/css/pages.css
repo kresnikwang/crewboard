@@ -21,6 +21,12 @@
 .ts-color-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .ts-proj-code { font-size: 11px; font-weight: 600; color: var(--text-tertiary); background: var(--bg); padding: 1px 6px; border-radius: 3px; margin-right: 2px; white-space: nowrap; }
 .ts-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+.ts-footer .ts-sync-hint { margin-left: auto; }
+.ts-add-form { display: flex; gap: 8px; }
+.ts-add-form select { width: 220px; min-width: 0; height: auto; border-radius: 8px; font-size: 13px; }
+.ts-empty { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 56px 16px; text-align: center; }
+.ts-empty h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.ts-empty p { margin: -6px 0 0; font-size: 13.5px; color: var(--text-secondary); }
 .table-scroll-hint { color: var(--text-secondary); font-size: 12px; margin: 0 0 10px; display: none; }
 .resource-status-filter { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .resource-status-filter .btn { min-height: 44px; }

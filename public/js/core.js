@@ -159,7 +159,7 @@ window.apiBookingWithConflictConfirm = async function apiBookingWithConflictConf
       if (conflicts.length > 8) lines.push('• ' + (typeof t === 'function' ? t('schedule.conflict_more', { count: conflicts.length }) : conflicts.length + ' items'));
       // Only leave conflicts still require confirmation + force
       var title = typeof t === 'function' ? t('schedule.conflict_force_title') : 'Conflicts with leave. Force create/update?';
-      var ok = window.confirm(title + '\n\n' + lines.join('\n'));
+      var ok = await window.confirmDialog({ title: title, body: lines.join('\n'), confirmLabel: t('schedule.conflict_force_ok') });
       if (!ok) throw err;
       var body = Object.assign({}, (opts && opts.body) || {}, { force: true });
       var forced = await window.api(path, Object.assign({}, opts, { body: body }));
@@ -864,6 +864,58 @@ window.closeModal = function closeModal() {
     window._clearEditSpanContext();
   }
 };
+
+// --------------- Confirm dialog (instead of window.confirm) ---------------
+// A native <dialog>: the browser makes the page inert, keeps focus inside, closes
+// on Esc and gives focus back. Questions raised at the same time wait their turn.
+var _confirmQueue = Promise.resolve();
+
+/**
+ * Ask a yes/no question. Resolves to true only when the confirm button is used.
+ * @param {{title: string, body?: string, confirmLabel: string, danger?: boolean}} opts
+ *   danger: for things that cannot be taken back; Enter then lands on Cancel
+ */
+window.confirmDialog = function confirmDialog(opts) {
+  var answer = _confirmQueue.then(function () { return _askConfirm(opts); });
+  _confirmQueue = answer.catch(function () {});
+  return answer;
+};
+
+function _askConfirm(opts) {
+  return new Promise(function (resolve) {
+    var dialog = document.createElement('dialog');
+    dialog.className = 'confirm-dialog';
+    dialog.setAttribute('aria-labelledby', 'confirm-title');
+    dialog.innerHTML = '<form method="dialog"><h1 id="confirm-title"></h1><p id="confirm-text"></p>' +
+      '<div class="confirm-actions"><button class="btn btn-outline" value="cancel"></button><button class="btn" value="ok"></button></div></form>';
+    dialog.querySelector('h1').textContent = opts.title;
+    var text = dialog.querySelector('p');
+    if (opts.body) {
+      text.textContent = opts.body;
+      dialog.setAttribute('aria-describedby', 'confirm-text');
+    } else {
+      text.remove();
+    }
+    var cancel = dialog.querySelector('[value="cancel"]');
+    var ok = dialog.querySelector('[value="ok"]');
+    cancel.textContent = t('common.cancel');
+    ok.textContent = opts.confirmLabel;
+    ok.classList.add(opts.danger ? 'btn-danger' : 'btn-primary');
+    (opts.danger ? cancel : ok).autofocus = true;
+
+    // Over an edit window, live inside it: Bootstrap pulls focus back otherwise.
+    // Keys stay in here, or Esc would close that window as well.
+    var overlay = document.getElementById('modal-overlay');
+    (overlay && overlay.classList.contains('show') ? overlay : document.body).appendChild(dialog);
+    dialog.addEventListener('keydown', function (e) { e.stopPropagation(); });
+    dialog.addEventListener('close', function () {
+      var confirmed = dialog.returnValue === 'ok';
+      dialog.remove();
+      resolve(confirmed);
+    }, { once: true });
+    dialog.showModal();
+  });
+}
 
 // 监听 Bootstrap Modal 的 hidden 事件，确保内容清空在动画结束后执行
 document.addEventListener('DOMContentLoaded', function() {

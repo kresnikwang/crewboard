@@ -535,8 +535,18 @@ window.saveResource = async function saveResource(id) {
   }
 };
 
+/** Deleted people, clients and projects cannot be brought back from the app. */
+function confirmDelete(titleKey, detail) {
+  return window.confirmDialog({
+    title: t(titleKey),
+    body: (detail ? detail + '\n' : '') + t('manage.delete_is_final'),
+    confirmLabel: t('common.delete'),
+    danger: true
+  });
+}
+
 window.deleteResource = async function deleteResource(id) {
-  if (!confirm(t('manage.confirm_delete_resource'))) return;
+  if (!(await confirmDelete('manage.confirm_delete_resource'))) return;
   try {
     await api('/api/resources/' + id, { method: 'DELETE' });
     toast(t('manage.resource_deleted'));
@@ -551,7 +561,11 @@ var resourceStatusPending = new Set();
 window.setResourceArchived = async function setResourceArchived(id, archived) {
   if (resourceStatusPending.has(id)) return;
   var resource = managedResources.concat(archivedResources).find(function (r) { return r.id === id; });
-  if (archived && !confirm(t('manage.confirm_archive_resource', { name: resource ? resource.name : '' }))) return;
+  if (archived && !(await window.confirmDialog({
+    title: t('manage.confirm_archive_resource', { name: resource ? resource.name : '' }),
+    body: t('manage.archive_resource_effect'),
+    confirmLabel: t('common.archive')
+  }))) return;
   resourceStatusPending.add(id);
   var buttons = document.querySelectorAll('#btn-archive-resource, .btn-res-restore[data-id="' + id + '"]');
   buttons.forEach(function (btn) { btn.disabled = true; });
@@ -829,7 +843,7 @@ function renderProjectsTable(container) {
       '</td>' +
       '<td class="col-client">' + escapeHtml(p.client_name || '') + '</td>' +
       '<td class="col-dates">' + escapeHtml(dateRange) + '</td>' +
-      '<td class="col-billable">' + (p.billable ? 'Yes' : 'No') + '</td>' +
+      '<td class="col-billable">' + t(p.billable ? 'common.yes' : 'common.no') + '</td>' +
       (canManagePC ? '<td class="col-actions">' +
         '<button class="btn-icon btn-edit" title="' + t('common.edit') + '">&#9998;</button>' +
         archiveBtnHtml +
@@ -907,9 +921,11 @@ window.batchArchiveSelectedProjects = async function batchArchiveSelectedProject
     .filter(function (p) { return pcSelectedProjectIds.has(p.id); })
     .map(function (p) { return p.name; });
 
-  var msg = t('manage.bulk_archive_confirm', { count: ids.length }) + '\n\n' + names.join('\n');
-  msg += '\n\n' + t('common.restore') + '?';
-  if (!confirm(msg)) return;
+  if (!(await window.confirmDialog({
+    title: t('manage.bulk_archive_confirm', { count: ids.length }),
+    body: names.join('\n') + '\n\n' + t('manage.archive_is_reversible'),
+    confirmLabel: t('common.archive')
+  }))) return;
 
   var btn = document.getElementById('btn-bulk-archive');
   if (btn) { btn.disabled = true; btn.textContent = t('common.loading'); }
@@ -1010,7 +1026,7 @@ window.showClientModal = function showClientModal(id) {
       '</div>' +
       '<div class="rg-field">' +
         '<div class="rg-field-icon"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 17c0-3 3-5 7-5s7 2 7 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="7" r="3" stroke="currentColor" stroke-width="1.5"/></svg></div>' +
-        '<div class="rg-field-body"><div class="rg-field-label">Color</div>' + buildColorDropdownHtml(colorVal, 'client-color') + '</div>' +
+        '<div class="rg-field-body"><div class="rg-field-label">' + t('manage.color_label') + '</div>' + buildColorDropdownHtml(colorVal, 'client-color') + '</div>' +
       '</div>' +
       '<div class="rg-field">' +
         '<div class="rg-field-icon"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M4 5h12M4 10h12M4 15h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></div>' +
@@ -1036,14 +1052,8 @@ window.showClientModal = function showClientModal(id) {
   document.getElementById('btn-save-client').addEventListener('click', function () { saveClient(id || null); });
   document.getElementById('btn-cancel-client').addEventListener('click', closeModal);
   if (isEdit) {
-    document.getElementById('btn-archive-client-modal').addEventListener('click', function () {
-      closeModal();
-      archiveClient(id);
-    });
-    document.getElementById('btn-delete-client-modal').addEventListener('click', function () {
-      closeModal();
-      deleteClient(id);
-    });
+    document.getElementById('btn-archive-client-modal').addEventListener('click', function () { archiveClient(id); });
+    document.getElementById('btn-delete-client-modal').addEventListener('click', function () { deleteClient(id); });
   }
 };
 
@@ -1065,10 +1075,9 @@ window.saveClient = async function saveClient(id) {
 
 window.deleteClient = async function deleteClient(id) {
   var projectCount = state.projects.filter(function (p) { return p.client_id === id; }).length;
-  var msg = t('manage.confirm_delete_client');
-  if (projectCount > 0) msg += '\n' + projectCount + ' ' + t('manage.linked_projects') + '.';
-  if (!confirm(msg)) return;
-  try { await api('/api/clients/' + id, { method: 'DELETE' }); toast(t('manage.client_deleted')); invalidateProjectDataCaches(); loadProjects(); }
+  var detail = projectCount ? t('manage.delete_client_projects', { count: projectCount }) : '';
+  if (!(await confirmDelete('manage.confirm_delete_client', detail))) return;
+  try { await api('/api/clients/' + id, { method: 'DELETE' }); closeModal(); toast(t('manage.client_deleted')); invalidateProjectDataCaches(); loadProjects(); }
   catch (err) { toast(t('common.delete_failed') + ': ' + err.message, 'error'); }
 };
 
@@ -1123,7 +1132,9 @@ window.loadProjectScopes = async function loadProjectScopes(projectId) {
       });
 
       deleteBtn.addEventListener('click', async function () {
-        if (!confirm(t('manage.scope_delete_confirm'))) return;
+        if (!(await window.confirmDialog({
+          title: t('manage.scope_delete_confirm'), body: t('manage.scope_delete_effect'), confirmLabel: t('common.delete'), danger: true
+        }))) return;
         try {
           await api('/api/project-scopes/' + scopeId, { method: 'DELETE' });
           toast(t('manage.scope_deleted'));
@@ -1228,14 +1239,8 @@ window.showProjectModal = async function showProjectModal(id) {
   document.getElementById('btn-save-project').addEventListener('click', function () { saveProject(id || null); });
   document.getElementById('btn-cancel-project').addEventListener('click', closeModal);
   if (isEdit) {
-    document.getElementById('btn-archive-proj-modal').addEventListener('click', function () {
-      closeModal();
-      archiveProject(id);
-    });
-    document.getElementById('btn-delete-proj-modal').addEventListener('click', function () {
-      closeModal();
-      deleteProject(id);
-    });
+    document.getElementById('btn-archive-proj-modal').addEventListener('click', function () { archiveProject(id); });
+    document.getElementById('btn-delete-proj-modal').addEventListener('click', function () { deleteProject(id); });
 
     // Load existing scopes
     loadProjectScopes(id);
@@ -1293,17 +1298,19 @@ window.saveProject = async function saveProject(id) {
 };
 
 window.deleteProject = async function deleteProject(id) {
-  if (!confirm(t('manage.confirm_delete_project'))) return;
-  try { await api('/api/projects/' + id, { method: 'DELETE' }); toast(t('manage.project_deleted')); invalidateProjectDataCaches(); loadProjects(); }
+  if (!(await confirmDelete('manage.confirm_delete_project'))) return;
+  try { await api('/api/projects/' + id, { method: 'DELETE' }); closeModal(); toast(t('manage.project_deleted')); invalidateProjectDataCaches(); loadProjects(); }
   catch (err) { toast(t('common.delete_failed') + ': ' + err.message, 'error'); }
 };
 
 // --------------- Archive / Unarchive ---------------
 window.archiveProject = async function archiveProject(id) {
-  var p = state.projects.find(function (p) { return p.id === id; });
-  if (!confirm(t('manage.archive_project') + ' "' + (p ? p.name : '') + '"?')) return;
-  try { await api('/api/projects/' + id + '/archive', { method: 'PATCH' }); toast(t('manage.project_archived')); invalidateProjectDataCaches(); loadProjects(); }
-  catch (err) { toast(t('manage.archive_failed') + ': ' + err.message, 'error'); }
+  try {
+    await api('/api/projects/' + id + '/archive', { method: 'PATCH' });
+    closeModal();
+    toast(t('manage.project_archived'), 'success', { actionLabel: t('schedule.undo'), onAction: function () { unarchiveProject(id); } });
+    invalidateProjectDataCaches(); loadProjects();
+  } catch (err) { toast(t('manage.archive_failed') + ': ' + err.message, 'error'); }
 };
 
 window.unarchiveProject = async function unarchiveProject(id) {
@@ -1314,11 +1321,14 @@ window.unarchiveProject = async function unarchiveProject(id) {
 window.archiveClient = async function archiveClient(id) {
   var c = state.clients.find(function (c) { return c.id === id; });
   var projectCount = state.projects.filter(function (p) { return p.client_id === id; }).length;
-  var msg = t('manage.archive_client') + ' "' + (c ? c.name : '') + '"?';
-  if (projectCount > 0) msg += '\n' + projectCount + ' linked projects will also be archived.';
-  msg += '\n' + t('common.restore') + '?';
-  if (!confirm(msg)) return;
-  try { await api('/api/clients/' + id + '/archive', { method: 'PATCH' }); toast(t('manage.client_archived')); invalidateProjectDataCaches(); loadProjects(); }
+  // Asks first instead of offering undo: restoring a client restores all of its
+  // projects, including any that had been archived earlier
+  if (!(await window.confirmDialog({
+    title: t('manage.confirm_archive_client', { name: c ? c.name : '' }),
+    body: (projectCount ? t('manage.archive_client_projects', { count: projectCount }) + '\n' : '') + t('manage.archive_is_reversible'),
+    confirmLabel: t('common.archive')
+  }))) return;
+  try { await api('/api/clients/' + id + '/archive', { method: 'PATCH' }); closeModal(); toast(t('manage.client_archived')); invalidateProjectDataCaches(); loadProjects(); }
   catch (err) { toast(t('manage.archive_failed') + ': ' + err.message, 'error'); }
 };
 

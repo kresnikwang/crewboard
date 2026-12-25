@@ -11,6 +11,11 @@ async function createPerson(page, name) {
   }, name);
 }
 
+async function answer(page, name) {
+  await page.locator('.confirm-dialog').getByRole('button', { name, exact: true }).click();
+  await expect(page.locator('.confirm-dialog')).toHaveCount(0);
+}
+
 test('编辑窗口存档、列表重新启用，排班与工时选择同步更新', async ({ page }) => {
   await goToPage(page, 'resources');
   const id = await createPerson(page, 'E2E可恢复人员');
@@ -19,11 +24,9 @@ test('编辑窗口存档、列表重新启用，排班与工时选择同步更�
     await row.locator('.btn-res-edit').click();
     await expect(page.locator('#btn-archive-resource')).toHaveText('存档人员');
     await expect(page.locator('#modal .resource-archive-hint')).toContainText('登录权限不变');
-    page.once('dialog', async dialog => {
-      expect(dialog.message()).toContain('E2E可恢复人员');
-      await dialog.accept();
-    });
     await page.locator('#btn-archive-resource').click();
+    await expect(page.locator('.confirm-dialog')).toContainText('E2E可恢复人员');
+    await answer(page, '存档');
     await expect(page.locator('#modal-overlay')).toBeHidden();
     await expect(row).toHaveCount(0);
     await goToPage(page, 'timesheets');
@@ -55,22 +58,22 @@ test('取消及请求失败保留人员状态，失败后可重试', async ({ pa
   const id = await createPerson(page, 'E2E存档失败重试');
   try {
     await page.locator(`#resource-list tr[data-id="${id}"] .btn-res-edit`).click();
-    page.once('dialog', dialog => dialog.dismiss());
     await page.locator('#btn-archive-resource').click();
+    await answer(page, '取消');
     await expect(page.locator('#modal-overlay')).toBeVisible();
     const stillActive = await page.evaluate(async id => (await api('/api/resources')).some(r => r.id === id), id);
     expect(stillActive).toBe(true);
     await page.route(`**/api/resources/${id}/archive`, route => route.fulfill({
       status: 500, contentType: 'application/json', body: JSON.stringify({ error: '测试失败，请重试' })
     }));
-    page.once('dialog', dialog => dialog.accept());
     await page.locator('#btn-archive-resource').click();
+    await answer(page, '存档');
     await expect(page.locator('.toast-msg').filter({ hasText: '测试失败，请重试' })).toBeVisible();
     await expect(page.locator('#btn-archive-resource')).toBeEnabled();
     await expect(page.locator('#modal-overlay')).toBeVisible();
     await page.unroute(`**/api/resources/${id}/archive`);
-    page.once('dialog', dialog => dialog.accept());
     await page.locator('#btn-archive-resource').click();
+    await answer(page, '存档');
     await expect(page.locator('#modal-overlay')).toBeHidden();
     await expect(page.locator(`#resource-list tr[data-id="${id}"]`)).toHaveCount(0);
   } finally {

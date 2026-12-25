@@ -176,6 +176,7 @@ function edgeAutoScroll(clientX, clientY) {
 
 /** True when a Bootstrap (or fallback) modal is open. */
 function isModalOpen() {
+  if (document.querySelector('.confirm-dialog[open]')) return true;
   var el = document.getElementById('modal-overlay');
   if (!el) return false;
   return el.classList.contains('show') || el.classList.contains('showing') ||

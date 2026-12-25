@@ -42,6 +42,11 @@ test.describe('排程键盘操作', () => {
   let team;
   let ids;
   test.beforeEach(async ({ page }) => { await restoreAdminSession(page); ({ team, ids } = await setup(page)); });
+
+  test('桌面上筛选项直接可见，没有多余的筛选按钮', async ({ page }) => {
+    await expect(page.locator('#schedule-filter-team')).toBeVisible();
+    await expect(page.locator('#schedule-filter-toggle')).toBeHidden();
+  });
   test.afterEach(async ({ page }) => cleanup(page, ids));
 
   test('整个网格一个 Tab 位，方向键移动，回车新建与编辑', async ({ page }) => {

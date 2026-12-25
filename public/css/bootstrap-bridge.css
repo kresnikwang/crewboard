@@ -645,8 +645,7 @@ body {
   border-color: var(--border);
   border-radius: var(--radius);
   height: 32px;
-  padding-top: 4px;
-  padding-bottom: 4px;
+  padding: 4px 30px 4px 10px;
 }
 .select-input.form-select:focus {
   border-color: var(--primary);

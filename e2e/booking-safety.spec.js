@@ -61,18 +61,17 @@ test.describe('排程数据安全', () => {
 
     await page.locator('#bk-date-start').fill(week[0]);
     await page.locator('#bk-date-end').fill(week[2]);
-    const saveAndAnswer = async (answer) => {
-      // Answer while the click is still pending: an open dialog blocks it
-      await Promise.all([
-        page.waitForEvent('dialog').then((dialog) => dialog[answer]()),
-        page.locator('#modal-footer .btn-primary').click(),
-      ]);
-    };
-    await saveAndAnswer('dismiss');
+    const question = page.getByRole('dialog', { name: '部分日期有休假' });
+    await page.locator('#modal-footer .btn-primary').click();
+    await expect(question).toContainText(week[1]);
+    // Esc answers the question only: the edit window behind it stays open
+    await page.keyboard.press('Escape');
+    await expect(question).toHaveCount(0);
     await expect(page.locator('#bk-date-end')).toBeVisible();
     expect((await list(page)).map((b) => b.date)).toEqual([week[0]]);
 
-    await saveAndAnswer('accept');
+    await page.locator('#modal-footer .btn-primary').click();
+    await question.getByRole('button', { name: '跳过并继续' }).click();
     await expect(page.locator('#modal-overlay')).toBeHidden();
     expect((await list(page)).map((b) => b.date)).toEqual([week[0], week[2]]);
   });

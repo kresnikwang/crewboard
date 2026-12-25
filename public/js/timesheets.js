@@ -18,6 +18,7 @@
   var _initialValues = {};   // { 'pid_date': {hours, notes} } for incremental save
   var _autoSaveTimer = null;
   var _presetEl = null;      // preset buttons container
+  var _addedRows = {};       // { 'rid_weekStart': ['pid_0', …] } rows added by hand, kept until hours are saved
 
   /* --------------------------------------------------
      1. loadTimesheets — main render function
@@ -154,8 +155,16 @@
       if (b.scope_name) scopeNameMap[b.project_id + '_' + (b.project_scope_id || 0)] = b.scope_name;
     });
 
-    var relevantRows = [];
-    relevantKeys.forEach(function (key) {
+    /* Rows added by hand, or holding draft hours, have nothing on the server yet */
+    var weekKey = rid + '_' + startStr;
+    var draftData = isOwnResource ? readDraft(rid, startStr) : null;
+    (_addedRows[weekKey] || []).concat(Object.keys(draftData || {}).map(function (key) {
+      return key.split('_').slice(0, 2).join('_');
+    })).forEach(function (key) {
+      if (/_0$/.test(key) && projectMap[parseInt(key, 10)]) relevantKeys.add(key);
+    });
+
+    function rowFromKey(key) {
       var parts = key.split('_');
       var pid = parseInt(parts[0], 10);
       var scopeId = parseInt(parts[1], 10);
@@ -167,7 +176,7 @@
       var code = p ? p.code : '';
       var scopeName = scopeNameMap[key] || '';
 
-      relevantRows.push({
+      return {
         project_id: pid,
         project_scope_id: scopeId || null,
         name: name,
@@ -175,8 +184,9 @@
         client_name: clientName,
         color: color,
         code: code
-      });
-    });
+      };
+    }
+    var relevantRows = Array.from(relevantKeys).map(rowFromKey);
 
     // Sort rows by project name, then scope name
     relevantRows.sort(function (a, b) {
@@ -187,11 +197,6 @@
 
     var gridEl = document.getElementById('timesheet-container');
     if (!gridEl) return;
-
-    if (!relevantRows.length) {
-      gridEl.innerHTML = '<div class="empty-message">' + t('timesheets.no_records') + '</div>';
-      return;
-    }
 
     /* ---- build maps ---- */
     var tsMap = {};
@@ -205,7 +210,7 @@
       tsMap[key] = ts.hours;
       tsSourceMap[key] = ts.source || 'manual';
       notesMap[key] = ts.notes || '';
-      _initialValues[key] = { hours: String(ts.hours || ''), notes: ts.notes || '' };
+      _initialValues[key] = { hours: ts.hours == null ? '' : String(ts.hours), notes: ts.notes || '' };
     });
 
     var scheduleMap = {};
@@ -215,19 +220,74 @@
       scheduleMap[key] = (scheduleMap[key] || 0) + b.hours;
     });
 
-    /* ---- try restore draft from localStorage ---- */
-    var draftData = null;
-    var draftKey = getDraftKey(rid, startStr);
-    try {
-      var draftRaw = localStorage.getItem(draftKey);
-      if (draftRaw) draftData = JSON.parse(draftRaw);
-    } catch (e) {}
+    var maps = { hours: tsMap, sources: tsSourceMap, scheduled: scheduleMap, notes: notesMap };
+    /* ---- all users can edit and save their own timesheets ---- */
+    var isReadOnly = !isOwnResource && !canViewOthers;
+
+    function pickerHtml() {
+      return isReadOnly || !rid ? '' : buildProjectPicker(projects, relevantRows);
+    }
+
+    function bindPicker() {
+      var form = gridEl.querySelector('.ts-add-form');
+      if (!form) return;
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var select = form.querySelector('select');
+        if (select.value) addProjectRow(select.value + '_0');
+        else select.focus();
+      });
+    }
+
+    /* Adds to the table in place, so hours typed but not saved stay put */
+    function addProjectRow(key) {
+      (_addedRows[weekKey] = _addedRows[weekKey] || []).push(key);
+      var row = rowFromKey(key);
+      relevantRows.push(row);
+      if (relevantRows.length === 1) {
+        showTable();
+      } else {
+        var totals = gridEl.querySelector('.ts-totals-row');
+        totals.insertAdjacentHTML('beforebegin', buildRow(days, row, maps));
+        bindRows(totals.previousElementSibling);
+        gridEl.querySelector('.ts-add-slot').innerHTML = pickerHtml();
+        bindPicker();
+      }
+      gridEl.querySelector('.ts-input[data-project="' + row.project_id + '"][data-project-scope=""]').focus();
+    }
+
+    function showTable() {
+      gridEl.innerHTML = buildTable(days, relevantRows, maps, pickerHtml());
+      updateTotals(days, relevantRows);
+      bindRows(gridEl);
+      bindPicker();
+      var saveBtn = document.getElementById('ts-save');
+      saveBtn.disabled = isReadOnly;
+      if (isReadOnly) saveBtn.title = t('timesheets.no_permission');
+      else saveBtn.onclick = function () { handleSave(days, false); };
+    }
+
+    /* Keep manual copy button for managers who want to force-copy */
+    var copyBtn = document.getElementById('ts-copy-from-schedule');
+    if (copyBtn) {
+      copyBtn.style.display = perms.book_others ? '' : 'none';
+      copyBtn.onclick = copyFromSchedule;
+    }
+
+    if (!relevantRows.length) {
+      var picker = pickerHtml();
+      gridEl.innerHTML = '<div class="ts-empty"><h2>' + t('timesheets.no_records') + '</h2>' +
+        (picker ? '<p>' + t('timesheets.empty_hint') + '</p>' + picker : '') +
+        '<a class="btn btn-outline" href="#schedule?view=week&start=' + startStr + '">' + t('timesheets.view_schedule') + '</a></div>';
+      bindPicker();
+      return;
+    }
 
     /* ---- render table ---- */
-    gridEl.innerHTML = buildTable(days, relevantRows, tsMap, tsSourceMap, scheduleMap, notesMap);
+    showTable();
 
     /* ---- apply draft over rendered table ---- */
-    if (draftData && isOwnResource) {
+    if (draftData) {
       var applied = 0;
       Object.keys(draftData).forEach(function (key) {
         var parts = key.split('_');
@@ -253,82 +313,60 @@
       }
     }
 
-    /* ---- all users can edit and save their own timesheets ---- */
-    var isReadOnly = !isOwnResource && !canViewOthers;
-
-    /* ---- attach save handler ---- */
-    var saveBtn = document.getElementById('ts-save');
-    if (saveBtn) {
-      if (isReadOnly) {
-        saveBtn.disabled = true;
-        saveBtn.title = t('timesheets.no_permission');
-      } else {
-        saveBtn.disabled = false;
-        saveBtn.onclick = function () {
-          handleSave(days, false);
-        };
-      }
-    }
-
-    /* ---- attach input handlers ---- */
-    gridEl.querySelectorAll('.ts-input').forEach(function (input) {
-      if (isReadOnly) {
-        input.disabled = true;
-        input.style.cursor = 'default';
-      } else {
-        input.addEventListener('input', function () {
-          updateTotals(days, relevantRows);
-          debouncedAutoSave();
-        });
-        input.addEventListener('focus', function () {
-          showPresetButtons(input);
-        });
-        input.addEventListener('blur', function () {
-          hidePresetButtons();
-        });
-        input.addEventListener('keydown', function (e) {
-          handleCellKeydown(e, input, days, relevantRows);
-        });
-      }
-    });
-
-    /* ---- attach notes handlers ---- */
-    gridEl.querySelectorAll('.ts-notes-btn').forEach(function (btn) {
-      if (isReadOnly) {
-        btn.disabled = true;
-        btn.style.opacity = '0.3';
-      } else {
-        btn.addEventListener('click', function (e) {
-          e.stopPropagation();
-          var scopeId = btn.dataset.projectScope || '';
-          var inp = document.querySelector('.ts-input[data-project="' + btn.dataset.project + '"][data-project-scope="' + scopeId + '"][data-date="' + btn.dataset.date + '"]');
-          openNotesModal(btn.dataset.project, btn.dataset.date, inp ? (inp.dataset.notes || '') : '', function (newNotes) {
-            if (inp) {
-              inp.dataset.notes = newNotes;
-              updateNotesIndicator(inp);
-              debouncedAutoSave();
-            }
+    function bindRows(root) {
+      /* ---- attach input handlers ---- */
+      root.querySelectorAll('.ts-input').forEach(function (input) {
+        if (isReadOnly) {
+          input.disabled = true;
+          input.style.cursor = 'default';
+        } else {
+          input.addEventListener('input', function () {
+            updateTotals(days, relevantRows);
+            debouncedAutoSave();
           });
-        });
-      }
-    });
+          input.addEventListener('focus', function () {
+            showPresetButtons(input);
+          });
+          input.addEventListener('blur', function () {
+            hidePresetButtons();
+          });
+          input.addEventListener('keydown', function (e) {
+            handleCellKeydown(e, input, days, relevantRows);
+          });
+        }
+      });
 
-    /* Keep manual copy button for managers who want to force-copy */
-    var copyBtn = document.getElementById('ts-copy-from-schedule');
-    if (copyBtn) {
-      var permsForCopy = window.state.permissions || {};
-      if (!permsForCopy.book_others) {
-        copyBtn.style.display = 'none';
-      } else {
-        copyBtn.style.display = '';
-        copyBtn.onclick = copyFromSchedule;
-      }
+      /* ---- attach notes handlers ---- */
+      root.querySelectorAll('.ts-notes-btn').forEach(function (btn) {
+        if (isReadOnly) {
+          btn.disabled = true;
+          btn.style.opacity = '0.3';
+        } else {
+          btn.addEventListener('click', function (e) {
+            e.stopPropagation();
+            var scopeId = btn.dataset.projectScope || '';
+            var inp = document.querySelector('.ts-input[data-project="' + btn.dataset.project + '"][data-project-scope="' + scopeId + '"][data-date="' + btn.dataset.date + '"]');
+            openNotesModal(btn.dataset.project, btn.dataset.date, inp ? (inp.dataset.notes || '') : '', function (newNotes) {
+              if (inp) {
+                inp.dataset.notes = newNotes;
+                updateNotesIndicator(inp);
+                debouncedAutoSave();
+              }
+            });
+          });
+        }
+      });
     }
   };
 
   /* ---- get draft localStorage key ---- */
   function getDraftKey(resourceId, weekStart) {
     return 'ts_draft_' + resourceId + '_' + weekStart;
+  }
+
+  function readDraft(resourceId, weekStart) {
+    try { return JSON.parse(localStorage.getItem(getDraftKey(resourceId, weekStart))); }
+    catch (e) { return null; }
   }
 
   /* ---- clear draft ---- */
@@ -342,7 +380,7 @@
   /* --------------------------------------------------
      Table builder
      -------------------------------------------------- */
-  function buildTable(days, rows, tsMap, tsSourceMap, scheduleMap, notesMap) {
+  function buildTable(days, rows, maps, pickerHtml) {
     var html = '<p class="table-scroll-hint">' + t('common.scroll_table') + '</p><div class="ts-table-wrap" tabindex="0" role="region" aria-label="' + esc(t('timesheets.title')) + '"><table class="ts-table"><thead><tr><th scope="col">' + t('timesheets.project') + '</th>';
 
     days.forEach(function (d, idx) {
@@ -352,96 +390,104 @@
     });
     html += '<th>' + t('timesheets.total') + '</th></tr></thead><tbody>';
 
-    /* ---- daily totals accumulators ---- */
-    var dayTotals = [];
-    var i;
-    for (i = 0; i < days.length; i++) dayTotals.push(0);
-    var weekTotal = 0;
+    html += rows.map(function (r) { return buildRow(days, r, maps); }).join('');
 
-    /* ---- project rows ---- */
-    rows.forEach(function (r) {
-      var rowTotal = 0;
-      var color = r.color || '#6366F1';
-      var codeLabel = r.code ? '<span class="ts-proj-code">' + esc(r.code) + '</span>' : '';
-      var scopeLabel = r.scope_name ? '<span class="ts-scope-label" style="font-size:11px; background:#e0e7ff; color:#4f46e5; padding:1px 4px; border-radius:3px; margin-left:6px; font-weight:500; display:inline-block; vertical-align:middle;">' + esc(r.scope_name) + '</span>' : '';
-
-      var rowId = r.project_id + '-' + (r.project_scope_id || 0);
-
-      html += '<tr data-project-id="' + r.project_id + '" data-project-scope-id="' + (r.project_scope_id || '') + '">' +
-        '<td style="border-left:3px solid ' + color + '">' +
-        '<div class="ts-project-cell" style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">' +
-        '<span class="ts-color-dot" style="background:' + color + '"></span>' +
-        codeLabel + esc(r.name) + scopeLabel + '</div></td>';
-
-      days.forEach(function (d, idx) {
-        var dateStr = fmt(d);
-        var key = r.project_id + '_' + (r.project_scope_id || 0) + '_' + dateStr;
-        var val = tsMap[key];
-        var source = tsSourceMap[key] || 'manual';
-        var placeholder = scheduleMap[key] || '';
-        var displayVal = (val !== undefined && val !== null) ? val : '';
-        var isWeekend = d.getDay() === 0 || d.getDay() === 6;
-        var weekendCls = isWeekend ? ' ts-weekend' : '';
-        var notes = notesMap[key] || '';
-
-        /* Variance highlight: if actual differs from scheduled by >20% */
-        var varClass = '';
-        if (displayVal !== '' && placeholder !== '') {
-          var actual = parseFloat(displayVal);
-          var sched  = parseFloat(placeholder);
-          if (sched > 0 && Math.abs(actual - sched) / sched > 0.2) {
-            varClass = ' ts-input-variance';
-          }
-        }
-
-        /* Synced-from-booking highlight: light tint to indicate auto-filled */
-        var syncedClass = (source === 'booking' && displayVal !== '') ? ' ts-input-synced' : '';
-
-        html += '<td class="' + weekendCls.trim() + '">' +
-          '<div class="ts-cell-wrap">' +
-          '<input type="number" class="ts-input' + varClass + syncedClass + '"' +
-          ' aria-label="' + esc(t('timesheets.cell_label', { project: r.name, date: dateStr })).replace(/"/g, '&quot;') + '"' +
-          ' data-project="' + r.project_id + '"' +
-          ' data-project-scope="' + (r.project_scope_id || '') + '"' +
-          ' data-date="' + dateStr + '"' +
-          ' data-source="' + source + '"' +
-          ' data-notes="' + esc(notes) + '"' +
-          ' value="' + displayVal + '"' +
-          ' placeholder="' + placeholder + '"' +
-          ' min="0" max="24" step="0.5">' +
-          '<button type="button" class="ts-notes-btn' + (notes ? ' ts-notes-active' : '') + '"' +
-          ' aria-label="' + esc(t('timesheets.notes_label', { project: r.name, date: dateStr })).replace(/"/g, '&quot;') + '"' +
-          ' data-project="' + r.project_id + '" data-project-scope="' + (r.project_scope_id || '') + '" data-date="' + dateStr + '"' +
-          ' title="' + (notes ? esc(notes) : t('timesheets.add_notes')) + '">' +
-          '<svg width="12" height="12" viewBox="0 0 16 16" fill="none">' +
-          '<path d="M3 3h10v10H3z" stroke="currentColor" stroke-width="1.2"/>' +
-          '<path d="M5 6h6M5 8.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>' +
-          '</svg></button></div></td>';
-
-        var hours = (displayVal !== '') ? parseFloat(displayVal) : 0;
-        rowTotal += hours;
-        dayTotals[idx] += hours;
-      });
-
-      weekTotal += rowTotal;
-      html += '<td class="ts-row-total" id="ts-row-total-' + rowId + '">' + rowTotal + '</td></tr>';
-    });
-
-    /* ---- totals row ---- */
+    /* ---- totals row, filled in by updateTotals ---- */
     html += '<tr class="ts-totals-row"><td>' + t('timesheets.total') + '</td>';
-    dayTotals.forEach(function (t, idx) {
-      var isWeekend = days[idx].getDay() === 0 || days[idx].getDay() === 6;
-      var weekendCls = isWeekend ? ' ts-weekend' : '';
-      html += '<td class="' + weekendCls.trim() + '" id="ts-day-total-' + idx + '">' + t + '</td>';
+    days.forEach(function (d, idx) {
+      var isWeekend = d.getDay() === 0 || d.getDay() === 6;
+      html += '<td class="' + (isWeekend ? 'ts-weekend' : '') + '" id="ts-day-total-' + idx + '"></td>';
     });
-    html += '<td id="ts-week-total">' + weekTotal + '</td></tr>';
+    html += '<td id="ts-week-total"></td></tr></tbody></table></div>';
 
-    html += '</tbody></table></div>';
-    html += '<div class="ts-footer">' +
+    html += '<div class="ts-footer"><div class="ts-add-slot">' + pickerHtml + '</div>' +
       '<span class="ts-sync-hint">' + t('timesheets.sync_hint') + '</span>' +
       '<button class="btn btn-primary" id="ts-save">' + t('timesheets.save_hours') + '</button>' +
       '</div>';
     return html;
+  }
+
+  /** Choose a project to add a row for; projects already in the table are left out. */
+  function buildProjectPicker(projects, rows) {
+    var taken = {};
+    rows.forEach(function (r) { if (!r.project_scope_id) taken[r.project_id] = true; });
+    var groups = {};
+    projects.forEach(function (p) {
+      if (taken[p.id]) return;
+      var client = p.client_name || '';
+      groups[client] = (groups[client] || '') + '<option value="' + p.id + '">' + esc(p.name) + '</option>';
+    });
+    var names = Object.keys(groups).sort(function (a, b) { return a.localeCompare(b); });
+    if (!names.length) return '';
+    return '<form class="ts-add-form"><select class="ts-add-project form-select form-select-sm" aria-label="' + t('timesheets.pick_project') + '">' +
+      '<option value="">' + t('timesheets.pick_project') + '</option>' +
+      names.map(function (name) {
+        return name ? '<optgroup label="' + esc(name).replace(/"/g, '&quot;') + '">' + groups[name] + '</optgroup>' : groups[name];
+      }).join('') + '</select><button class="btn btn-outline">' + t('timesheets.add_project') + '</button></form>';
+  }
+
+  function buildRow(days, r, maps) {
+    var html = '';
+    var color = r.color || '#6366F1';
+    var codeLabel = r.code ? '<span class="ts-proj-code">' + esc(r.code) + '</span>' : '';
+    var scopeLabel = r.scope_name ? '<span class="ts-scope-label" style="font-size:11px; background:#e0e7ff; color:#4f46e5; padding:1px 4px; border-radius:3px; margin-left:6px; font-weight:500; display:inline-block; vertical-align:middle;">' + esc(r.scope_name) + '</span>' : '';
+
+    var rowId = r.project_id + '-' + (r.project_scope_id || 0);
+
+    html += '<tr data-project-id="' + r.project_id + '" data-project-scope-id="' + (r.project_scope_id || '') + '">' +
+      '<td style="border-left:3px solid ' + color + '">' +
+      '<div class="ts-project-cell" style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">' +
+      '<span class="ts-color-dot" style="background:' + color + '"></span>' +
+      codeLabel + esc(r.name) + scopeLabel + '</div></td>';
+
+    days.forEach(function (d, idx) {
+      var dateStr = fmt(d);
+      var key = r.project_id + '_' + (r.project_scope_id || 0) + '_' + dateStr;
+      var val = maps.hours[key];
+      var source = maps.sources[key] || 'manual';
+      var placeholder = maps.scheduled[key] || '';
+      var displayVal = (val !== undefined && val !== null) ? val : '';
+      var isWeekend = d.getDay() === 0 || d.getDay() === 6;
+      var weekendCls = isWeekend ? ' ts-weekend' : '';
+      var notes = maps.notes[key] || '';
+
+      /* Variance highlight: if actual differs from scheduled by >20% */
+      var varClass = '';
+      if (displayVal !== '' && placeholder !== '') {
+        var actual = parseFloat(displayVal);
+        var sched  = parseFloat(placeholder);
+        if (sched > 0 && Math.abs(actual - sched) / sched > 0.2) {
+          varClass = ' ts-input-variance';
+        }
+      }
+
+      /* Synced-from-booking highlight: light tint to indicate auto-filled */
+      var syncedClass = (source === 'booking' && displayVal !== '') ? ' ts-input-synced' : '';
+
+      html += '<td class="' + weekendCls.trim() + '">' +
+        '<div class="ts-cell-wrap">' +
+        '<input type="number" class="ts-input' + varClass + syncedClass + '"' +
+        ' aria-label="' + esc(t('timesheets.cell_label', { project: r.name, date: dateStr })).replace(/"/g, '&quot;') + '"' +
+        ' data-project="' + r.project_id + '"' +
+        ' data-project-scope="' + (r.project_scope_id || '') + '"' +
+        ' data-date="' + dateStr + '"' +
+        ' data-source="' + source + '"' +
+        ' data-notes="' + esc(notes) + '"' +
+        ' value="' + displayVal + '"' +
+        ' placeholder="' + placeholder + '"' +
+        ' min="0" max="24" step="0.5">' +
+        '<button type="button" class="ts-notes-btn' + (notes ? ' ts-notes-active' : '') + '"' +
+        ' aria-label="' + esc(t('timesheets.notes_label', { project: r.name, date: dateStr })).replace(/"/g, '&quot;') + '"' +
+        ' data-project="' + r.project_id + '" data-project-scope="' + (r.project_scope_id || '') + '" data-date="' + dateStr + '"' +
+        ' title="' + (notes ? esc(notes) : t('timesheets.add_notes')) + '">' +
+        '<svg width="12" height="12" viewBox="0 0 16 16" fill="none">' +
+        '<path d="M3 3h10v10H3z" stroke="currentColor" stroke-width="1.2"/>' +
+        '<path d="M5 6h6M5 8.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>' +
+        '</svg></button></div></td>';
+
+    });
+
+    return html + '<td class="ts-row-total" id="ts-row-total-' + rowId + '"></td></tr>';
   }
 
   /* ---- update notes indicator on an input ---- */
@@ -580,6 +626,7 @@
     var inputs = document.querySelectorAll('.ts-input');
     var entries = [];
     var changedCount = 0;
+    var noteWithoutHours = null; // a note is stored with its hours, so it needs some
 
     inputs.forEach(function (input) {
       var val = input.value.trim();
@@ -616,8 +663,8 @@
           status:      'draft'
         });
         changedCount++;
-      } else if (notesChanged && init) {
-        /* Only notes changed, hours cleared: update to empty hours but keep notes */
+      } else if (init) {
+        /* Hours cleared, or only the note changed: store 0 hours and keep the note */
         entries.push({
           project_id:  parseInt(input.dataset.project, 10),
           project_scope_id: scopeNum,
@@ -628,8 +675,16 @@
           status:      'draft'
         });
         changedCount++;
+      } else {
+        noteWithoutHours = noteWithoutHours || input;
       }
     });
+
+    if (noteWithoutHours) {
+      toast(t('timesheets.note_needs_hours'), 'error');
+      noteWithoutHours.focus();
+      return;
+    }
 
     if (changedCount === 0) {
       if (!isAutoSave) toast(t('timesheets.no_changes'), 'info');
@@ -656,27 +711,14 @@
      Notes modal
      -------------------------------------------------- */
   function openNotesModal(projectId, date, currentNotes, onSave) {
-    var modalTitle = document.getElementById('modal-title');
-    var modalBody = document.getElementById('modal-body');
-    var modalFooter = document.getElementById('modal-footer');
-    if (!modalTitle || !modalBody || !modalFooter) return;
-
-    modalTitle.textContent = t('timesheets.add_notes');
-    modalBody.innerHTML = '<div class="form-group"><textarea id="ts-note-text" class="text-input form-control" rows="3" placeholder="' + t('timesheets.add_notes') + '">' + esc(currentNotes) + '</textarea></div>';
-    modalFooter.innerHTML = '<button class="btn btn-outline" data-bs-dismiss="modal">' + t('common.cancel') + '</button>' +
-      '<button class="btn btn-primary" id="ts-note-save">' + t('common.save') + '</button>';
-
-    var bsModal = window.bs && window.bs.Modal && window.bs.Modal.getOrCreateInstance(document.getElementById('modal-overlay'));
-    if (bsModal) bsModal.show();
-
-    var saveBtn = document.getElementById('ts-note-save');
-    if (saveBtn) {
-      saveBtn.onclick = function () {
-        var text = document.getElementById('ts-note-text').value.trim();
-        onSave(text);
-        if (bsModal) bsModal.hide();
-      };
-    }
+    window.showModal(t('timesheets.add_notes'),
+      '<div class="form-group"><textarea id="ts-note-text" class="text-input form-control" rows="3" aria-label="' + t('timesheets.add_notes') + '">' + esc(currentNotes) + '</textarea></div>',
+      '<button class="btn btn-outline" data-bs-dismiss="modal">' + t('common.cancel') + '</button>' +
+      '<button class="btn btn-primary" id="ts-note-save">' + t('common.save') + '</button>');
+    document.getElementById('ts-note-save').onclick = function () {
+      onSave(document.getElementById('ts-note-text').value.trim());
+      window.closeModal();
+    };
   }
 
   /* --------------------------------------------------
@@ -748,13 +790,13 @@
   function copyFromSchedule() {
     var inputs = document.querySelectorAll('.ts-input');
     if (!inputs.length) {
-      toast(t('timesheets.load_first'), 'error');
+      toast(t('timesheets.no_hours_to_copy'), 'info');
       return;
     }
 
     var bookingMap = {};
     _currentBookings.forEach(function (b) {
-      var key = b.project_id + '_' + b.date;
+      var key = b.project_id + '_' + (b.project_scope_id || '') + '_' + b.date;
       bookingMap[key] = (bookingMap[key] || 0) + b.hours;
     });
 
@@ -762,7 +804,7 @@
     var skipped = 0;
 
     inputs.forEach(function (input) {
-      var key = input.dataset.project + '_' + input.dataset.date;
+      var key = input.dataset.project + '_' + input.dataset.projectScope + '_' + input.dataset.date;
       var bookingHours = bookingMap[key];
       if (bookingHours == null) return;
 
@@ -782,11 +824,9 @@
     });
 
     var days = weekDates(state.tsWeekStart).slice(0, 7);
-    var allInputs = document.querySelectorAll('.ts-input');
-    var projectIds = {};
-    allInputs.forEach(function (inp) { projectIds[inp.dataset.project] = true; });
-    var projectList = Object.keys(projectIds).map(function (id) { return { id: parseInt(id, 10) }; });
-    updateTotals(days, projectList);
+    updateTotals(days, Array.from(document.querySelectorAll('.ts-table tr[data-project-id]')).map(function (tr) {
+      return { project_id: tr.dataset.projectId, project_scope_id: tr.dataset.projectScopeId };
+    }));
 
     if (filled > 0) {
       toast(t('timesheets.copied') + ' ' + filled + ' ' + t('timesheets.records') + (skipped > 0 ? ', ' + skipped + ' ' + t('timesheets.skipped') : ''), 'success');

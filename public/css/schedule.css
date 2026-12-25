@@ -1617,14 +1617,14 @@
 }
 
 /* Extra filters sit in the toolbar row; on phones they open from a button */
-.sched-filter-toggle { display: none; }
+.btn.sched-filter-toggle:not(.btn-close) { display: none; } /* as specific as the .btn rule it overrides */
 .sched-filter-more { display: contents; }
 
 @media (max-width: 768px) {
   .schedule-toolbar { padding: 8px 12px; gap: 8px; }
   .sched-filter-search { flex: 1; width: auto; min-width: 0; }
   .sched-filter-search input { height: 40px; }
-  .sched-filter-toggle { display: inline-flex; min-height: 40px; gap: 4px; }
+  .btn.sched-filter-toggle:not(.btn-close) { display: inline-flex; min-height: 40px; gap: 4px; }
   .sched-filter-count:not(:empty) {
     min-width: 18px; padding: 0 5px; border-radius: 9px;
     background: var(--primary); color: #fff; font-size: 11px; line-height: 18px;
