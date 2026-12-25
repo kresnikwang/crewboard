@@ -176,9 +176,9 @@
 }
 .auth-page.hidden { display: none; }
 
-/* Left branding panel — mirrors sidebar aesthetic */
+/* Left branding panel — sleek dark slate showcase */
 .auth-brand {
-  width: 44%; min-width: 380px; background: var(--sidebar-bg);
+  width: 44%; min-width: 380px; background: #0F172A;
   display: flex; align-items: center; justify-content: center;
   padding: 48px; position: relative; overflow: hidden;
 }
@@ -465,8 +465,9 @@
 .sidebar-avatar-text {
   width: 32px; height: 32px; border-radius: 50%; display: flex;
   align-items: center; justify-content: center;
-  background: rgba(255,255,255,.15); color: #fff;
-  font-size: 14px; font-weight: 600; flex-shrink: 0;
+  background: var(--primary-light); color: var(--primary);
+  font-size: 13px; font-weight: 600; flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.06);
 }
 
 /* === THEME COLOR PICKER === */
@@ -485,20 +486,20 @@
 .theme-label { font-size: 11px; text-align: center; margin-top: 3px; color: var(--text-secondary); }
 .theme-option { display: flex; flex-direction: column; align-items: center; }
 
-/* === DYNAMIC THEME === */
-.app.theme-classic-orange { --sidebar-bg: #2B4A82; --primary: #A94D08; --primary-hover: #8F4106; --primary-light: #FFF3E8; }
-.app.theme-warm-grey { --sidebar-bg: #44403C; --primary: #78716C; --primary-hover: #66605B; --primary-light: #F5F5F4; }
-.app.theme-cool-grey { --sidebar-bg: #374151; --primary: #6B7280; --primary-hover: #5A606C; --primary-light: #F3F4F6; }
-.app.theme-sage { --sidebar-bg: #3D4F3D; --primary: #466B46; --primary-hover: #3B5A3B; --primary-light: #F0F5F0; }
-.app.theme-dusty-rose { --sidebar-bg: #5C3D4A; --primary: #925769; --primary-hover: #7C4959; --primary-light: #FDF2F5; }
-.app.theme-soft-teal { --sidebar-bg: #2D4A4A; --primary: #377579; --primary-hover: #2E6366; --primary-light: #F0F7F7; }
-.app.theme-lavender { --sidebar-bg: #433B60; --primary: #71619C; --primary-hover: #605284; --primary-light: #F5F3FA; }
-.app.theme-ocean { --sidebar-bg: #1E3A5F; --primary: #356B96; --primary-hover: #2D5A7F; --primary-light: #EEF4FA; }
-.app.theme-forest { --sidebar-bg: #2B3D2B; --primary: #497349; --primary-hover: #3E613E; --primary-light: #EFF5EF; }
-.app.theme-sunset { --sidebar-bg: #5D3322; --primary: #B74918; --primary-hover: #9B3E14; --primary-light: #FFF0E8; }
-.app.theme-midnight { --sidebar-bg: #1A1A2E; --primary: #4A4A8A; --primary-hover: #3E3E75; --primary-light: #F0F0F8; }
-.app.theme-golden { --sidebar-bg: #3D3520; --primary: #81630F; --primary-hover: #6D540C; --primary-light: #FDF8E8; }
-.app.theme-coral { --sidebar-bg: #4A2830; --primary: #B44537; --primary-hover: #993A2E; --primary-light: #FFF0EE; }
+/* === DYNAMIC THEME (preserves Option A light sidebar; tints brand accent) === */
+.app.theme-classic-orange { --primary: #C2590A; --primary-hover: #9A4607; --primary-light: #FFF7ED; --accent: #C2590A; }
+.app.theme-warm-grey { --primary: #57534E; --primary-hover: #44403C; --primary-light: #F5F5F4; --accent: #57534E; }
+.app.theme-cool-grey { --primary: #4B5563; --primary-hover: #374151; --primary-light: #F3F4F6; --accent: #4B5563; }
+.app.theme-sage { --primary: #3F6A4A; --primary-hover: #33583D; --primary-light: #F0F7F2; --accent: #3F6A4A; }
+.app.theme-dusty-rose { --primary: #9D4E68; --primary-hover: #833F56; --primary-light: #FDF2F6; --accent: #9D4E68; }
+.app.theme-soft-teal { --primary: #0F766E; --primary-hover: #0D5F59; --primary-light: #F0FDFA; --accent: #0F766E; }
+.app.theme-lavender { --primary: #6D5BD0; --primary-hover: #5846B8; --primary-light: #F5F3FF; --accent: #6D5BD0; }
+.app.theme-ocean { --primary: #2563EB; --primary-hover: #1D4ED8; --primary-light: #EFF6FF; --accent: #2563EB; }
+.app.theme-forest { --primary: #2F6F4E; --primary-hover: #255A3F; --primary-light: #ECFDF5; --accent: #2F6F4E; }
+.app.theme-sunset { --primary: #C2410C; --primary-hover: #9A3412; --primary-light: #FFF7ED; --accent: #C2410C; }
+.app.theme-midnight { --primary: #4338CA; --primary-hover: #3730A3; --primary-light: #EEF2FF; --accent: #4338CA; }
+.app.theme-golden { --primary: #A16207; --primary-hover: #854D0E; --primary-light: #FEFCE8; --accent: #A16207; }
+.app.theme-coral { --primary: #BE123C; --primary-hover: #9F1239; --primary-light: #FFF1F2; --accent: #BE123C; }
 
 /* === PROJECTS & CLIENTS PAGE — Tabs + Table === */
 .pc-tabs { display: flex; gap: 0; }
@@ -630,11 +631,11 @@
 }
 
 .ts-table th {
-  border-bottom: 1px solid rgba(232,224,216,.90);
+  border-bottom: 1px solid var(--border);
 }
 
 .ts-table td {
-  border-bottom: 1px solid rgba(232,224,216,.74);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .ts-input {
@@ -673,7 +674,7 @@
 }
 
 .ts-preset-bar {
-  border-color: rgba(232,224,216,.70);
+  border-color: var(--border);
   border-radius: 10px;
   box-shadow: var(--shadow-lg);
 }
@@ -701,12 +702,12 @@
 }
 
 .member-card {
-  border-color: rgba(232,224,216,.80);
+  border-color: var(--border);
   transition: box-shadow .15s var(--ease-out), border-color .15s var(--ease-out), transform .15s var(--ease-out);
 }
 
 .member-card:hover {
-  border-color: rgba(59,125,221,.18);
+  border-color: rgba(37, 99, 235, 0.24);
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
 }

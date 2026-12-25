@@ -286,4 +286,258 @@ test.describe('Schedule UI', () => {
     })).toBe('current');
   });
 
+  test('拖拽移动与拉伸显示实时气泡，支持乐观更新与撤销', async ({ page }) => {
+    const state = loadState();
+    const adminHeaders = { Authorization: 'Bearer ' + state.token };
+    const dates = await page.evaluate(async () => {
+      window.apiCache.invalidateAll();
+      await window.loadSchedule();
+      const d0 = new Date(window.state.scheduleWeekStart);
+      const out = [];
+      for (let i = 0; i < 4; i++) {
+        const d = new Date(d0);
+        d.setDate(d.getDate() + i);
+        out.push(
+          d.getFullYear() + '-' +
+          String(d.getMonth() + 1).padStart(2, '0') + '-' +
+          String(d.getDate()).padStart(2, '0')
+        );
+      }
+      return out;
+    });
+    const project = await page.request.post('/api/projects', {
+      headers: adminHeaders,
+      data: { name: 'HUD乐观测试项目-' + Date.now() },
+    });
+    expect(project.ok()).toBeTruthy();
+    const projectId = (await project.json()).id;
+
+    const created = await page.request.post('/api/bookings', {
+      headers: adminHeaders,
+      data: {
+        resource_id: state.resourceId,
+        project_id: projectId,
+        date: dates[0],
+        hours: 4,
+        force: true,
+      },
+    });
+    expect(created.ok()).toBeTruthy();
+    const bookingId = (await created.json()).id;
+
+    try {
+      await page.evaluate(async () => {
+        window.apiCache.invalidateAll();
+        await window.loadSchedule();
+      });
+
+      const block = page.locator(`.booking-block[data-booking-id="${bookingId}"]`);
+      const targetCell = page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[2]}"]`);
+      await block.scrollIntoViewIfNeeded();
+      await expect(block).toBeVisible();
+      await expect(targetCell).toBeVisible();
+
+      // Hold the shift API response so we can assert 0ms optimistic UI movement before server returns
+      let releaseShift;
+      const shiftHeld = new Promise((resolve) => { releaseShift = resolve; });
+      let shiftIntercepted = false;
+      await page.route('**/api/bookings/shift', async (route) => {
+        if (!shiftIntercepted) {
+          shiftIntercepted = true;
+          await shiftHeld;
+        }
+        await route.continue();
+      });
+
+      const fromBox = await block.boundingBox();
+      const toBox = await targetCell.boundingBox();
+      await page.mouse.move(fromBox.x + fromBox.width / 2, fromBox.y + fromBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(toBox.x + toBox.width / 2, toBox.y + 18, { steps: 6 });
+
+      // Live drag HUD bubble must appear during drag
+      const hud = page.locator('.schedule-drag-hud.visible');
+      await expect(hud).toBeVisible();
+      await expect(hud).toContainText('+2');
+
+      await page.mouse.up();
+      await expect(hud).toBeHidden();
+
+      // Optimistic update: moved to dates[2] immediately BEFORE server responds
+      await expect(
+        page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[2]}"] .booking-block[data-booking-id="${bookingId}"]`)
+      ).toBeVisible();
+
+      // Now let the server response finish → Undo toast appears
+      releaseShift();
+      const undoBtn = page.locator('.toast-action-btn').last();
+      await expect(undoBtn).toBeVisible();
+
+      // Click Undo → booking returns to dates[0]
+      const undoShift = page.waitForResponse((r) => r.url().includes('/api/bookings/shift') && r.ok());
+      await undoBtn.click();
+      await undoShift;
+
+      await expect(
+        page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[0]}"] .booking-block[data-booking-id="${bookingId}"]`)
+      ).toBeVisible();
+      await expect(
+        page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[2]}"] .booking-block[data-booking-id="${bookingId}"]`)
+      ).toHaveCount(0);
+
+      await page.unroute('**/api/bookings/shift');
+
+      // Now test right-edge resize extend + HUD + Undo
+      const blockAgain = page.locator(`.booking-block[data-booking-id="${bookingId}"]`);
+      const nextCell = page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[1]}"]`);
+      await blockAgain.hover();
+      const handleBox = await blockAgain.locator('.resize-handle').boundingBox();
+      const nextBox = await nextCell.boundingBox();
+
+      const extendReq = page.waitForResponse((r) => r.url().endsWith('/api/bookings') && r.request().method() === 'POST' && r.ok());
+      await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(nextBox.x + nextBox.width / 2, nextBox.y + 18, { steps: 6 });
+
+      await expect(hud).toBeVisible();
+      await expect(hud).toContainText('+1');
+      await page.mouse.up();
+      await extendReq;
+
+      await expect(
+        page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[1]}"] .booking-block`)
+      ).toHaveCount(1);
+
+      const undoExtend = page.waitForResponse((r) => r.url().includes('/api/bookings/batch-delete') && r.ok());
+      await page.locator('.toast-action-btn').last().click();
+      await undoExtend;
+
+      await expect(
+        page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[1]}"] .booking-block`)
+      ).toHaveCount(0);
+    } finally {
+      await page.unroute('**/api/bookings/shift').catch(() => {});
+      await page.request.delete(`/api/bookings/${bookingId}`, { headers: adminHeaders }).catch(() => {});
+      await page.request.delete(`/api/projects/${projectId}`, { headers: adminHeaders }).catch(() => {});
+    }
+  });
+
+  test('跨人拖拽改派、右键快捷改工时、悬浮卡片、筛选条与项目聚光灯', async ({ page }) => {
+    const state = loadState();
+    const adminHeaders = { Authorization: 'Bearer ' + state.token };
+
+    const res2 = await page.request.post('/api/resources', {
+      headers: adminHeaders,
+      data: { name: '改派目标员工-' + Date.now(), team: '交互测试组' },
+    });
+    expect(res2.ok()).toBeTruthy();
+    const targetResId = (await res2.json()).id;
+
+    const projA = await page.request.post('/api/projects', {
+      headers: adminHeaders,
+      data: { name: '聚光灯项目A-' + Date.now() },
+    });
+    const projB = await page.request.post('/api/projects', {
+      headers: adminHeaders,
+      data: { name: '对照项目B-' + Date.now() },
+    });
+    const projAId = (await projA.json()).id;
+    const projBId = (await projB.json()).id;
+
+    const monday = await page.evaluate(async () => {
+      window.apiCache.invalidateAll();
+      await window.loadSchedule();
+      const d = window.state.scheduleWeekStart;
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    });
+
+    const bkA = await page.request.post('/api/bookings', {
+      headers: adminHeaders,
+      data: { resource_id: state.resourceId, project_id: projAId, date: monday, hours: 4, notes: '悬浮备注测试', force: true },
+    });
+    const bkB = await page.request.post('/api/bookings', {
+      headers: adminHeaders,
+      data: { resource_id: targetResId, project_id: projBId, date: monday, hours: 6, force: true },
+    });
+    const bkAId = (await bkA.json()).id;
+    const bkBId = (await bkB.json()).id;
+
+    try {
+      await page.evaluate(async () => {
+        window.apiCache.invalidateAll();
+        await window.loadSchedule();
+      });
+
+      const blockA = page.locator(`.booking-block[data-booking-id="${bkAId}"]`);
+      await expect(blockA).toBeVisible();
+
+      // 1. Rich Hover Card appears on hover
+      await blockA.hover();
+      const hoverCard = page.locator('.schedule-hovercard.visible');
+      await expect(hoverCard).toBeVisible({ timeout: 2000 });
+      await expect(hoverCard).toContainText('悬浮备注测试');
+
+      // 2. Right-click quick context menu → quick change hours 4h -> 8h + Undo
+      await blockA.click({ button: 'right' });
+      const ctxMenu = page.locator('.schedule-context-menu.open');
+      await expect(ctxMenu).toBeVisible();
+      const putHours = page.waitForResponse((r) => r.url().includes(`/api/bookings/${bkAId}`) && r.request().method() === 'PUT' && r.ok());
+      await ctxMenu.locator('.scm-hour-pill', { hasText: '8h' }).click();
+      await putHours;
+      await expect(blockA).toContainText('8h');
+
+      // Undo hours change back to 4h
+      const undoHours = page.waitForResponse((r) => r.url().includes(`/api/bookings/${bkAId}`) && r.request().method() === 'PUT' && r.ok());
+      await page.locator('.toast-action-btn').last().click();
+      await undoHours;
+      await expect(blockA).toContainText('4h');
+
+      // 3. Project Spotlight dims unrelated bookings
+      await page.locator('#schedule-filter-project').selectOption(String(projAId));
+      await expect(page.locator('#schedule-grid')).toHaveClass(/schedule-spotlight-active/);
+      await expect(page.locator(`.booking-block[data-booking-id="${bkAId}"]`)).toHaveClass(/spotlight-match/);
+      await expect(page.locator(`.booking-block[data-booking-id="${bkBId}"]`)).not.toHaveClass(/spotlight-match/);
+      await page.locator('#schedule-filter-clear').click();
+      await expect(page.locator('#schedule-grid')).not.toHaveClass(/schedule-spotlight-active/);
+
+      // 4. Cross-resource vertical drag reassign + Undo
+      const targetCell = page.locator(`.booking-cell[data-resource="${targetResId}"][data-date="${monday}"]`);
+      await blockA.scrollIntoViewIfNeeded();
+      const fromBox = await blockA.boundingBox();
+      const toBox = await targetCell.boundingBox();
+      const shiftReq = page.waitForResponse((r) => r.url().includes('/api/bookings/shift') && r.ok());
+      await page.mouse.move(fromBox.x + fromBox.width / 2, fromBox.y + fromBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(toBox.x + toBox.width / 2, toBox.y + toBox.height - 12, { steps: 8 });
+      await expect(page.locator('.schedule-drag-hud.visible')).toBeVisible();
+      await page.mouse.up();
+      await shiftReq;
+
+      await expect(
+        page.locator(`.booking-cell[data-resource="${targetResId}"][data-date="${monday}"] .booking-block[data-booking-id="${bkAId}"]`)
+      ).toBeVisible();
+
+      const undoReassign = page.waitForResponse((r) => r.url().includes('/api/bookings/shift') && r.ok());
+      await page.locator('.toast-action-btn').last().click();
+      await undoReassign;
+      await expect(
+        page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${monday}"] .booking-block[data-booking-id="${bkAId}"]`)
+      ).toBeVisible();
+
+      // 5. Team collapse & expand
+      const teamRow = page.locator('tr.team-divider[data-team="交互测试组"]');
+      await expect(teamRow).toBeVisible();
+      await teamRow.click();
+      await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`)).toHaveCount(0);
+      await page.locator('tr.team-divider[data-team="交互测试组"]').click();
+      await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`).first()).toBeVisible();
+    } finally {
+      await page.request.delete(`/api/bookings/${bkAId}`, { headers: adminHeaders }).catch(() => {});
+      await page.request.delete(`/api/bookings/${bkBId}`, { headers: adminHeaders }).catch(() => {});
+      await page.request.delete(`/api/resources/${targetResId}`, { headers: adminHeaders }).catch(() => {});
+      await page.request.delete(`/api/projects/${projAId}`, { headers: adminHeaders }).catch(() => {});
+      await page.request.delete(`/api/projects/${projBId}`, { headers: adminHeaders }).catch(() => {});
+    }
+  });
+
 });

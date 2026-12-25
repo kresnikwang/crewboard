@@ -421,18 +421,41 @@ window.splitBooking = function (id) {
   }
 
   var clickedId = clicked.id;
+  var splitRid = booking.resource_id;
+  var bkRef = _allBookings.find(function (b) { return b.id === clickedId; });
+  var prevSplitVal = bkRef ? (bkRef.split_after ? 1 : 0) : 0;
+
+  // Optimistic split immediately
+  if (bkRef) bkRef.split_after = 1;
+  renderScheduleRowsOptimistic(splitRid, { highlightIds: [clickedId] });
+
   api('/api/bookings/' + clickedId, {
     method: 'PUT',
     body: { split_after: 1 }
   }).then(function () {
-    var bk = _allBookings.find(function (b) { return b.id === clickedId; });
-    if (bk) bk.split_after = 1;
+    invalidateScheduleApiCaches();
     if (typeof markIgnoreBookingEdit === 'function') markIgnoreBookingEdit(800);
-    reloadAfterMutation(booking.resource_id);
-    toast(t('schedule.split_ready'), 'success');
+    pushScheduleUndo(t('schedule.split_ready'), async function () {
+      var cur = _allBookings.find(function (b) { return b.id === clickedId; });
+      if (cur) cur.split_after = prevSplitVal;
+      renderScheduleRowsOptimistic(splitRid, { highlightIds: [clickedId] });
+      try {
+        await api('/api/bookings/' + clickedId, {
+          method: 'PUT',
+          body: { split_after: prevSplitVal }
+        });
+        invalidateScheduleApiCaches();
+      } catch (err) {
+        if (cur) cur.split_after = 1;
+        renderScheduleRowsOptimistic(splitRid);
+        throw err;
+      }
+    });
   }).catch(function (err) {
     console.error('Split failed:', err);
-    toast(t('schedule.split_failed') + (err.message ? ': ' + err.message : ''), 'error');
+    if (bkRef) bkRef.split_after = prevSplitVal;
+    renderScheduleRowsOptimistic(splitRid);
+    toast(t('schedule.split_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
   });
 };
 
@@ -469,33 +492,70 @@ window.deleteBooking = async function (id) {
 
   if (deleteAll) {
     if (!confirm(t('schedule.confirm_delete_batch'))) return;
+    var batchIds = _editSpanContext.ids.slice();
+    var batchSnaps = _allBookings
+      .filter(function (b) { return batchIds.indexOf(b.id) >= 0; })
+      .map(function (b) { return Object.assign({}, b); });
+    var delRid = batchSnaps.length ? batchSnaps[0].resource_id : null;
+
+    // Optimistic remove + close modal immediately
+    _editSpanContext = null;
+    document.getElementById('modal').classList.remove('bk-modal');
+    closeModal();
+    if (batchIds.length) {
+      removeBookingsByIds(batchIds);
+      if (delRid) renderScheduleRowsOptimistic(delRid);
+    }
+
     try {
-      var delRid = null;
-      var firstBk = _allBookings.find(function (b) { return b.id === _editSpanContext.ids[0]; });
-      if (firstBk) delRid = firstBk.resource_id;
-      await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: _editSpanContext.ids } });
-      _editSpanContext = null;
-      document.getElementById('modal').classList.remove('bk-modal');
-      closeModal();
-      toast(t('schedule.batch_deleted'), 'success');
-      reloadAfterMutation(delRid);
+      await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: batchIds } });
+      invalidateScheduleApiCaches();
+      if (batchSnaps.length) {
+        pushScheduleUndo(t('schedule.batch_deleted'), function () {
+          return restoreDeletedBookings(batchSnaps);
+        });
+      } else {
+        toast(t('schedule.batch_deleted'), 'success');
+      }
     } catch (err) {
+      if (batchSnaps.length) {
+        _allBookings = _allBookings.concat(batchSnaps);
+        if (delRid) renderScheduleRowsOptimistic(delRid);
+      }
       toast(err.message || t('common.delete_failed'), 'error');
     }
     return;
   }
 
   if (!confirm(t('schedule.confirm_delete_booking'))) return;
+  var delOne = _allBookings.find(function (b) { return b.id === id; });
+  var delOneSnap = delOne ? Object.assign({}, delOne) : null;
+  var delOneRid = delOneSnap ? delOneSnap.resource_id : null;
+
+  // Optimistic remove + close modal immediately
+  _editSpanContext = null;
+  document.getElementById('modal').classList.remove('bk-modal');
+  closeModal();
+  if (delOneSnap) {
+    removeBookingsByIds([id]);
+    if (delOneRid) renderScheduleRowsOptimistic(delOneRid);
+  }
+
   try {
-    var delOne = _allBookings.find(function (b) { return b.id === id; });
-    var delOneRid = delOne ? delOne.resource_id : null;
     await api('/api/bookings/' + id, { method: 'DELETE' });
-    _editSpanContext = null;
-    document.getElementById('modal').classList.remove('bk-modal');
-    closeModal();
-    toast(t('schedule.booking_deleted'), 'success');
-    reloadAfterMutation(delOneRid);
+    invalidateScheduleApiCaches();
+    if (delOneSnap) {
+      pushScheduleUndo(t('schedule.booking_deleted'), function () {
+        return restoreDeletedBookings([delOneSnap]);
+      });
+    } else {
+      toast(t('schedule.booking_deleted'), 'success');
+    }
   } catch (err) {
+    if (delOneSnap) {
+      _allBookings.push(delOneSnap);
+      if (delOneRid) renderScheduleRowsOptimistic(delOneRid);
+    }
     toast(err.message || t('common.delete_failed'), 'error');
   }
 };

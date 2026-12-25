@@ -3,19 +3,19 @@
 /* === BUTTONS === */
 .btn:not(.btn-close) {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 40px; padding: 8px 14px; border-radius: 8px;
+  min-height: 36px; padding: 6px 13px; border-radius: 8px;
   font-size: 13px; font-weight: 500; border: none; cursor: pointer;
   transition: background-color .15s var(--ease-out), border-color .15s var(--ease-out), color .15s var(--ease-out), box-shadow .15s var(--ease-out), transform .1s var(--ease-out);
   font-family: var(--font); white-space: nowrap;
 }
-.btn:not(.btn-close):active { transform: scale(0.96); }
-.btn-primary { background: var(--primary); color: #fff; box-shadow: 0 1px 2px rgba(59,125,221,.20), 0 8px 18px rgba(59,125,221,.14); }
-.btn-primary:hover { background: var(--primary-hover); box-shadow: 0 2px 4px rgba(59,125,221,.18), 0 12px 28px rgba(59,125,221,.18); }
-.btn-outline { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
-.btn-outline:hover { background: var(--hover); border-color: rgba(59,125,221,.24); box-shadow: var(--shadow-sm); }
-.btn-danger { background: #FEE2E2; color: var(--danger); }
-.btn-danger:hover { background: #FECACA; }
-.btn-sm { min-height: 32px; padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+.btn:not(.btn-close):active { transform: scale(0.97); }
+.btn-primary { background: var(--primary); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.16), 0 1px 2px rgba(15,23,42,.12); }
+.btn-primary:hover { background: var(--primary-hover); box-shadow: inset 0 1px 0 rgba(255,255,255,.16), 0 3px 10px rgba(37,99,235,.22); }
+.btn-outline { background: var(--surface); color: var(--text); border: 1px solid var(--border); box-shadow: var(--shadow-xs); }
+.btn-outline:hover { background: var(--hover); border-color: #D1D5DB; box-shadow: var(--shadow-sm); }
+.btn-danger { background: #FEF2F2; color: #DC2626; border: 1px solid #FECACA; }
+.btn-danger:hover { background: #FEE2E2; }
+.btn-sm { min-height: 30px; padding: 4px 10px; font-size: 12px; border-radius: 7px; }
 
 /* === INPUTS === */
 .select-input, .date-input, .text-input {
@@ -70,18 +70,18 @@
   position: absolute; top: 20px; right: 24px; z-index: 10;
 }
 
-/* Sidebar: dark background adaptation */
+/* Sidebar: light minimal adaptation */
 .sidebar .lang-switch {
-  background: rgba(255,255,255,.08); margin: 0 16px 8px;
+  background: #ECEEF2; margin: 0 10px 8px; padding: 3px; border-radius: 8px;
 }
 .sidebar .lang-switch .lang-btn {
-  color: rgba(255,255,255,.5); font-size: 12px; padding: 4px 0; flex: 1;
+  color: var(--text-secondary); font-size: 12px; min-height: 28px; padding: 4px 0; flex: 1; border-radius: 6px;
 }
 .sidebar .lang-switch .lang-btn.active {
-  background: rgba(255,255,255,.15); color: #fff; box-shadow: none;
+  background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-xs);
 }
 .sidebar .lang-switch .lang-btn:hover:not(.active) {
-  color: rgba(255,255,255,.75);
+  color: var(--text);
 }
 
 .auth-footer {
@@ -133,7 +133,7 @@
 }
 .ms-dropdown {
   display: none; position: absolute; top: 100%; left: 0; right: 0; z-index: 100;
-  background: var(--surface); border: 1px solid rgba(232,224,216,.70); border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
   margin-top: 4px; max-height: 220px; overflow-y: auto;
   box-shadow: var(--shadow-lg);
 }

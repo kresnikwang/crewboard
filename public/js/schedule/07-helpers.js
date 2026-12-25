@@ -21,15 +21,122 @@ function truncate(str, maxLen) {
   return str.length > maxLen ? str.slice(0, maxLen) + '\u2026' : str;
 }
 
-/** Suppress the synthetic click that fires after a drag/resize mouseup. */
+/* ---- Live Floating Drag HUD Bubble ---- */
+var dragHud = (function () {
+  var el = null;
+  var badgeEl = null;
+  var titleEl = null;
+  var subEl = null;
+  var warnEl = null;
+  var visible = false;
+
+  function ensureEl() {
+    if (el && el.isConnected) return el;
+    el = document.createElement('div');
+    el.className = 'schedule-drag-hud';
+    el.setAttribute('aria-hidden', 'true');
+
+    var top = document.createElement('div');
+    top.className = 'drag-hud-top';
+
+    badgeEl = document.createElement('span');
+    badgeEl.className = 'drag-hud-badge';
+    top.appendChild(badgeEl);
+
+    titleEl = document.createElement('span');
+    titleEl.className = 'drag-hud-title';
+    top.appendChild(titleEl);
+
+    subEl = document.createElement('div');
+    subEl.className = 'drag-hud-sub';
+
+    warnEl = document.createElement('div');
+    warnEl.className = 'drag-hud-warn';
+    warnEl.style.display = 'none';
+
+    el.appendChild(top);
+    el.appendChild(subEl);
+    el.appendChild(warnEl);
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function positionAt(clientX, clientY) {
+    if (!el) return;
+    var rect = el.getBoundingClientRect();
+    var w = rect.width || 180;
+    var h = rect.height || 48;
+    var pad = 12;
+    var x = clientX + 14;
+    var y = clientY - h - 16;
+    if (x + w + pad > window.innerWidth) {
+      x = Math.max(pad, clientX - w - 14);
+    }
+    if (y < pad) {
+      y = Math.min(window.innerHeight - h - pad, clientY + 18);
+    }
+    el.style.transform = 'translate3d(' + Math.round(x) + 'px,' + Math.round(y) + 'px,0)';
+  }
+
+  return {
+    show: function (cfg) {
+      cfg = cfg || {};
+      ensureEl();
+      el.setAttribute('data-tone', cfg.tone || 'create');
+      if (cfg.badge) {
+        badgeEl.textContent = String(cfg.badge);
+        badgeEl.style.display = '';
+      } else {
+        badgeEl.textContent = '';
+        badgeEl.style.display = 'none';
+      }
+      titleEl.textContent = cfg.title ? String(cfg.title) : '';
+      if (cfg.sub) {
+        subEl.textContent = String(cfg.sub);
+        subEl.style.display = '';
+      } else {
+        subEl.textContent = '';
+        subEl.style.display = 'none';
+      }
+      if (cfg.warn) {
+        warnEl.textContent = String(cfg.warn);
+        warnEl.className = 'drag-hud-warn' + (cfg.warnIsError ? ' is-error' : '');
+        warnEl.style.display = '';
+      } else {
+        warnEl.textContent = '';
+        warnEl.style.display = 'none';
+      }
+      if (!visible) {
+        el.classList.add('visible');
+        visible = true;
+      }
+      if (typeof cfg.x === 'number' && typeof cfg.y === 'number') {
+        positionAt(cfg.x, cfg.y);
+      }
+    },
+    move: function (clientX, clientY) {
+      if (!visible || !el) return;
+      positionAt(clientX, clientY);
+    },
+    hide: function () {
+      if (!el) return;
+      visible = false;
+      el.classList.remove('visible');
+    }
+  };
+})();
+
+/** Suppress the synthetic click that fires inside #schedule-grid right after a drag/resize mouseup. */
 function suppressNextClick() {
   var active = true;
   function handler(ev) {
     if (!active) return;
     active = false;
+    document.removeEventListener('click', handler, true);
+    var grid = document.getElementById('schedule-grid');
+    if (grid && ev.target && !grid.contains(ev.target)) return;
     ev.stopPropagation();
     ev.preventDefault();
-    document.removeEventListener('click', handler, true);
   }
   document.addEventListener('click', handler, true);
   setTimeout(function () {
@@ -37,7 +144,7 @@ function suppressNextClick() {
       active = false;
       document.removeEventListener('click', handler, true);
     }
-  }, 400);
+  }, 150);
 }
 
 /**
@@ -160,7 +267,7 @@ function ensureSchedulePointerDelegation(scheduleGrid) {
     markIgnoreBookingEdit(1200);
 
     var id = parseInt(handle.dataset.bookingId, 10);
-    if (!id) return true;
+    if (!id || id < 0) return true;
 
     var now = Date.now();
     if (id === lastSplitId && now - lastSplitTs < 500) return true;
@@ -191,6 +298,7 @@ function ensureSchedulePointerDelegation(scheduleGrid) {
       var block = t.closest('.booking-block, .m-booking');
       if (!block) return;
       var bookingId = parseInt(block.dataset.bookingId, 10);
+      if (!bookingId || bookingId < 0) return;
       var booking = lookupBookingById(bookingId);
       if (!booking) return;
       if (!canBookForResource(booking.resource_id)) {
@@ -210,6 +318,7 @@ function ensureSchedulePointerDelegation(scheduleGrid) {
     if (isIgnoringBookingEdit()) return;
 
     var mid = parseInt(moveBlock.dataset.bookingId, 10);
+    if (!mid || mid < 0) return;
     var mb = lookupBookingById(mid);
     if (!mb) return;
     if (!canBookForResource(mb.resource_id)) return;
@@ -272,7 +381,7 @@ function ensureSchedulePointerDelegation(scheduleGrid) {
     if (block && !block.classList.contains('leave-block') && !block.classList.contains('m-leave')) {
       e.stopPropagation();
       var bookingId = parseInt(block.dataset.bookingId, 10);
-      if (bookingId) window.editBooking(bookingId);
+      if (bookingId && bookingId > 0) window.editBooking(bookingId);
       return;
     }
 

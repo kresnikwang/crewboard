@@ -163,6 +163,277 @@ Object.defineProperty(window, '_allLeave', {
 if (!state.scheduleView) state.scheduleView = 'week';
 var MONTH_WEEKS = 6; /* show 6 weeks in month view for continuous scroll */
 
+/* ---- Optimistic UI & Undo stack helpers ---- */
+var _tempBookingIdSeq = -1;
+function nextTempBookingId() {
+  return _tempBookingIdSeq--;
+}
+
+function addDaysYmd(ymd, delta) {
+  var d = new Date(ymd + 'T00:00:00');
+  d.setDate(d.getDate() + delta);
+  return d.getFullYear() + '-' +
+    String(d.getMonth() + 1).padStart(2, '0') + '-' +
+    String(d.getDate()).padStart(2, '0');
+}
+
+function listDatesInRange(startYmd, endYmd) {
+  var out = [];
+  if (!startYmd || !endYmd || startYmd > endYmd) return out;
+  var cur = startYmd;
+  var guard = 0;
+  while (cur <= endYmd && guard < 120) {
+    out.push(cur);
+    cur = addDaysYmd(cur, 1);
+    guard++;
+  }
+  return out;
+}
+
+function shortYmd(ymd) {
+  if (!ymd || ymd.length < 10) return ymd || '';
+  return ymd.slice(5).replace('-', '/');
+}
+
+function getResourceObj(resourceId) {
+  var list = state.resources || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].id === resourceId) return list[i];
+  }
+  return null;
+}
+
+function getResourceCapacity(resourceId) {
+  var r = getResourceObj(resourceId);
+  return (r && Number(r.hours_per_day)) || 8;
+}
+
+function getResourceName(resourceId) {
+  var r = getResourceObj(resourceId);
+  return (r && r.name) || '';
+}
+
+function getDayBookedHours(resourceId, dateStr, excludeIdsMap) {
+  var dmap = _bookingByResDate[resourceId];
+  if (!dmap) return 0;
+  var list = dmap[dateStr];
+  if (!list || !list.length) return 0;
+  var sum = 0;
+  for (var i = 0; i < list.length; i++) {
+    if (excludeIdsMap && excludeIdsMap[list[i].id]) continue;
+    sum += Number(list[i].hours) || 0;
+  }
+  return Math.round(sum * 10) / 10;
+}
+
+function hasLeaveOnDate(resourceId, dateStr) {
+  if (!_allLeave || !_allLeave.length) return false;
+  for (var i = 0; i < _allLeave.length; i++) {
+    if (_allLeave[i].resource_id === resourceId && _allLeave[i].date === dateStr) return true;
+  }
+  return false;
+}
+
+function invalidateScheduleApiCaches() {
+  if (window.apiCache) {
+    window.apiCache.invalidatePrefix('/api/schedule-data');
+    window.apiCache.invalidatePrefix('/api/bookings');
+  }
+}
+
+/* ---- Schedule Undo Stack ---- */
+var _scheduleUndoStack = [];
+var _undoInFlight = false;
+var _activeUndoToast = null;
+var _undoOwnerKey = '';
+
+function currentUndoOwnerKey() {
+  var u = state.user || {};
+  return String(u.id || '') + ':' + String(u.enterprise_id || '');
+}
+
+function isMacPlatform() {
+  try {
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  } catch (_) {
+    return false;
+  }
+}
+
+async function executeUndoEntry(entry) {
+  if (!entry || entry.done || _undoInFlight) return;
+  if (entry.ownerKey && entry.ownerKey !== currentUndoOwnerKey()) {
+    entry.done = true;
+    return;
+  }
+  entry.done = true;
+  _undoInFlight = true;
+  if (entry.toastCtrl && typeof entry.toastCtrl.dismiss === 'function') {
+    entry.toastCtrl.dismiss();
+  }
+  if (_activeUndoToast === entry.toastCtrl) _activeUndoToast = null;
+  try {
+    await entry.undoFn();
+    toast(t('schedule.undone'), 'info');
+  } catch (err) {
+    console.error('[schedule undo] failed:', err);
+    toast(t('schedule.undo_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+    reloadAfterMutation();
+  } finally {
+    _undoInFlight = false;
+  }
+}
+
+function pushScheduleUndo(label, undoFn, toastType) {
+  var ownerKey = currentUndoOwnerKey();
+  if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
+    _scheduleUndoStack = [];
+  }
+  _undoOwnerKey = ownerKey;
+  if (_activeUndoToast && typeof _activeUndoToast.dismiss === 'function') {
+    _activeUndoToast.dismiss();
+    _activeUndoToast = null;
+  }
+  var entry = {
+    label: label,
+    undoFn: undoFn,
+    ownerKey: ownerKey,
+    done: false,
+    toastCtrl: null
+  };
+  _scheduleUndoStack.push(entry);
+  if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
+
+  var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
+  entry.toastCtrl = toast(label, toastType || 'success', {
+    actionLabel: t('schedule.undo'),
+    actionHint: hint,
+    duration: 6500,
+    onAction: function () {
+      executeUndoEntry(entry);
+    }
+  });
+  _activeUndoToast = entry.toastCtrl;
+  return entry;
+}
+
+function undoLastScheduleAction() {
+  if (_undoInFlight) return false;
+  var ownerKey = currentUndoOwnerKey();
+  while (_scheduleUndoStack.length > 0) {
+    var entry = _scheduleUndoStack.pop();
+    if (entry && !entry.done && (!entry.ownerKey || entry.ownerKey === ownerKey)) {
+      executeUndoEntry(entry);
+      return true;
+    }
+  }
+  return false;
+}
+window.undoLastScheduleAction = undoLastScheduleAction;
+
+/**
+ * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
+ * Applies optimistic clones immediately, recreates contiguous segments on the server,
+ * restores any split_after markers, and syncs real IDs.
+ */
+async function restoreDeletedBookings(snapshots) {
+  if (!snapshots || !snapshots.length) return;
+  var ridsMap = Object.create(null);
+  var tempClones = snapshots.map(function (b) {
+    ridsMap[b.resource_id] = true;
+    return Object.assign({}, b, {
+      id: nextTempBookingId(),
+      _optimistic: true
+    });
+  });
+  var affectedRids = Object.keys(ridsMap).map(Number);
+  var tempIds = tempClones.map(function (c) { return c.id; });
+
+  _allBookings = _allBookings.concat(tempClones);
+  renderScheduleRowsOptimistic(affectedRids, { highlightIds: tempIds });
+
+  // Group by (resource, project, scope, hours, tentative, notes) + contiguous dates
+  var buckets = Object.create(null);
+  snapshots.forEach(function (b) {
+    var key = [
+      b.resource_id,
+      b.project_id,
+      b.project_scope_id != null ? b.project_scope_id : '',
+      parseFloat(b.hours),
+      b.is_tentative ? 1 : 0,
+      b.notes || ''
+    ].join('|');
+    if (!buckets[key]) buckets[key] = [];
+    buckets[key].push(b);
+  });
+
+  try {
+    var splitRestoreJobs = [];
+    var bucketKeys = Object.keys(buckets);
+    for (var bi = 0; bi < bucketKeys.length; bi++) {
+      var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
+        return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
+      });
+      // Partition into contiguous calendar date segments
+      var segs = [];
+      var curSeg = [list[0]];
+      for (var i = 1; i < list.length; i++) {
+        if (addDaysYmd(list[i - 1].date, 1) === list[i].date) {
+          curSeg.push(list[i]);
+        } else {
+          segs.push(curSeg);
+          curSeg = [list[i]];
+        }
+      }
+      segs.push(curSeg);
+
+      for (var si = 0; si < segs.length; si++) {
+        var seg = segs[si];
+        var first = seg[0];
+        var last = seg[seg.length - 1];
+        var res = await api('/api/bookings', {
+          method: 'POST',
+          body: {
+            resource_id: first.resource_id,
+            project_id: first.project_id,
+            project_scope_id: first.project_scope_id || null,
+            date: first.date,
+            end_date: last.date,
+            hours: first.hours,
+            notes: first.notes || '',
+            is_tentative: first.is_tentative ? 1 : 0,
+            force: true
+          }
+        });
+        var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
+        if (newIds.length === seg.length) {
+          for (var j = 0; j < seg.length; j++) {
+            if (seg[j].split_after === 1 || seg[j].split_after === true) {
+              splitRestoreJobs.push(newIds[j]);
+            }
+          }
+        }
+      }
+    }
+
+    for (var sj = 0; sj < splitRestoreJobs.length; sj++) {
+      await api('/api/bookings/' + splitRestoreJobs[sj], {
+        method: 'PUT',
+        body: { split_after: 1 }
+      });
+    }
+
+    reloadAfterMutation(affectedRids);
+  } catch (err) {
+    // Rollback temp clones on error
+    var tempSet = Object.create(null);
+    tempIds.forEach(function (tid) { tempSet[tid] = true; });
+    _allBookings = _allBookings.filter(function (b) { return !tempSet[b.id]; });
+    renderScheduleRowsOptimistic(affectedRids);
+    throw err;
+  }
+}
+
 /* --------------------------------------------------
    1. loadSchedule — main render function
    -------------------------------------------------- */

@@ -465,75 +465,167 @@ window.roleLabel = function roleLabel(role) {
   return role || '';
 };
 
-// --------------- Toast Notification (Bootstrap 5 实现) ---------------
-// 保留 window.toast(msg, type) 接口不变，内部改用 Bootstrap Toast API
-// type: 'success' | 'error' | 'info'
+// --------------- Toast Notification (支持操作按钮、悬停/聚焦暂停与可访问性) ---------------
+// 兼容 window.toast(msg, type, opts)
+// type: 'success' | 'error' | 'info' | 'warning'
+// opts: { actionLabel?: string, actionHint?: string, onAction?: () => void, duration?: number }
 (function () {
   var container = null;
 
   function getContainer() {
     if (!container) {
       container = document.createElement('div');
-      // 使用 Bootstrap 的 .toast-container 定位类，叠加自定义定位类
       container.className = 'toast-container position-fixed bottom-0 end-0 p-3';
+      container.setAttribute('role', 'region');
+      container.setAttribute('aria-label', 'Notifications');
       container.style.zIndex = '9999';
       document.body.appendChild(container);
     }
     return container;
   }
 
-  // 类型到图标和背景色映射
   var TYPE_MAP = {
-    success: { icon: '✓', bg: '#059669', label: 'Success' },
-    error:   { icon: '✕', bg: '#DC2626', label: 'Error' },
-    info:    { icon: 'ℹ', bg: '#3B7DDD', label: 'Info' }
+    success: { icon: '✓', label: 'Success' },
+    error:   { icon: '✕', label: 'Error' },
+    info:    { icon: 'i', label: 'Info' },
+    warning: { icon: '!', label: 'Warning' }
   };
 
-  window.toast = function toast(msg, type) {
+  window.toast = function toast(msg, type, opts) {
     type = type || 'success';
+    opts = (opts && typeof opts === 'object') ? opts : {};
     var meta = TYPE_MAP[type] || TYPE_MAP.success;
+    var hasAction = typeof opts.onAction === 'function' && !!opts.actionLabel;
+    var duration = typeof opts.duration === 'number'
+      ? opts.duration
+      : (hasAction ? 6000 : (type === 'error' ? 4000 : 2800));
 
-    // 创建 Bootstrap Toast 结构
     var el = document.createElement('div');
     el.className = 'toast toast-' + type;
-    el.setAttribute('role', 'alert');
+    el.setAttribute('role', type === 'error' ? 'alert' : 'status');
     el.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite');
     el.setAttribute('aria-atomic', 'true');
-    el.innerHTML =
-      '<div class="toast-body d-flex align-items-center gap-2">' +
-        '<span class="toast-icon" aria-hidden="true">' + meta.icon + '</span>' +
-        '<span class="toast-msg"></span>' +
-      '</div>';
-    /* Messages are built from server errors and user-entered names (e.g. a
-       resource name inside a conflict message), so they must be inserted as
-       text — concatenating them into innerHTML allowed markup in a name to
-       execute. Assign via textContent instead. */
-    var msgEl = el.querySelector('.toast-msg');
-    if (msgEl) msgEl.textContent = msg == null ? '' : String(msg);
+    el.style.setProperty('--toast-duration', duration + 'ms');
+
+    var body = document.createElement('div');
+    body.className = 'toast-body d-flex align-items-center gap-2';
+
+    var iconEl = document.createElement('span');
+    iconEl.className = 'toast-icon';
+    iconEl.setAttribute('aria-hidden', 'true');
+    iconEl.textContent = meta.icon;
+    body.appendChild(iconEl);
+
+    var msgEl = document.createElement('span');
+    msgEl.className = 'toast-msg';
+    var msgText = msg == null ? '' : String(msg);
+    msgEl.textContent = msgText;
+    body.appendChild(msgEl);
+
+    var dismissed = false;
+    var timer = null;
+    var remaining = duration;
+    var startedAt = Date.now();
+    var paused = false;
+
+    function dismiss() {
+      if (dismissed) return;
+      dismissed = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      var wasFocused = el.contains(document.activeElement);
+      var sibling = el.nextElementSibling || el.previousElementSibling;
+      el.classList.remove('show');
+      el.classList.add('hiding');
+      if (wasFocused && sibling) {
+        var nextBtn = sibling.querySelector('button');
+        if (nextBtn) nextBtn.focus();
+      }
+      setTimeout(function () {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      }, 280);
+    }
+
+    function scheduleDismiss() {
+      if (dismissed || paused || remaining <= 0) return;
+      startedAt = Date.now();
+      timer = setTimeout(dismiss, remaining);
+    }
+
+    function pauseTimer() {
+      if (dismissed || paused) return;
+      paused = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      remaining = Math.max(400, remaining - (Date.now() - startedAt));
+    }
+
+    function resumeTimer() {
+      if (dismissed || !paused) return;
+      paused = false;
+      scheduleDismiss();
+    }
+
+    if (hasAction) {
+      var actionBtn = document.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'toast-action-btn';
+      actionBtn.textContent = String(opts.actionLabel);
+      if (opts.actionHint) {
+        var kbd = document.createElement('kbd');
+        kbd.textContent = String(opts.actionHint);
+        actionBtn.appendChild(kbd);
+      }
+      actionBtn.addEventListener('click', function () {
+        actionBtn.disabled = true;
+        dismiss();
+        try { opts.onAction(); } catch (err) { console.error('[toast action]', err); }
+      });
+      body.appendChild(actionBtn);
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'toast-dismiss-btn';
+      closeBtn.setAttribute('aria-label', typeof window.t === 'function' ? window.t('common.close') : 'Close');
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', dismiss);
+      body.appendChild(closeBtn);
+    }
+
+    el.appendChild(body);
+
+    if (hasAction) {
+      var progress = document.createElement('div');
+      progress.className = 'toast-progress';
+      progress.setAttribute('aria-hidden', 'true');
+      el.appendChild(progress);
+    }
+
+    el.addEventListener('mouseenter', pauseTimer);
+    el.addEventListener('mouseleave', resumeTimer);
+    el.addEventListener('focusin', pauseTimer);
+    el.addEventListener('focusout', function (e) {
+      if (!el.contains(e.relatedTarget)) resumeTimer();
+    });
 
     var c = getContainer();
     c.appendChild(el);
 
-    if (window.bs && window.bs.isAvailable()) {
-      // 使用 Bootstrap Toast API
-      var bsToast = new window.bootstrap.Toast(el, {
-        autohide: true,
-        delay: 2500
-      });
-      el.addEventListener('hidden.bs.toast', function () {
-        el.remove();
-      });
-      bsToast.show();
-    } else {
-      // 降级处理：手动动画
-      requestAnimationFrame(function () {
-        el.classList.add('show');
-      });
-      setTimeout(function () {
-        el.classList.remove('show');
-        setTimeout(function () { el.remove(); }, 300);
-      }, 2500);
+    if (typeof document.ariaNotify === 'function') {
+      try {
+        document.ariaNotify(hasAction ? (msgText + ' Actions available') : msgText, {
+          priority: type === 'error' ? 'high' : 'normal'
+        });
+      } catch (_) {}
     }
+
+    requestAnimationFrame(function () {
+      el.classList.add('show');
+    });
+    scheduleDismiss();
+
+    return { dismiss: dismiss, element: el };
   };
 })();
 

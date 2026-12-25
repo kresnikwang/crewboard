@@ -172,12 +172,402 @@
   if (!state.scheduleView) state.scheduleView = 'week';
   var MONTH_WEEKS = 6; /* show 6 weeks in month view for continuous scroll */
 
+  /* ---- Optimistic UI & Undo stack helpers ---- */
+  var _tempBookingIdSeq = -1;
+  function nextTempBookingId() {
+    return _tempBookingIdSeq--;
+  }
+
+  function addDaysYmd(ymd, delta) {
+    var d = new Date(ymd + 'T00:00:00');
+    d.setDate(d.getDate() + delta);
+    return d.getFullYear() + '-' +
+      String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0');
+  }
+
+  function listDatesInRange(startYmd, endYmd) {
+    var out = [];
+    if (!startYmd || !endYmd || startYmd > endYmd) return out;
+    var cur = startYmd;
+    var guard = 0;
+    while (cur <= endYmd && guard < 120) {
+      out.push(cur);
+      cur = addDaysYmd(cur, 1);
+      guard++;
+    }
+    return out;
+  }
+
+  function shortYmd(ymd) {
+    if (!ymd || ymd.length < 10) return ymd || '';
+    return ymd.slice(5).replace('-', '/');
+  }
+
+  function getResourceObj(resourceId) {
+    var list = state.resources || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === resourceId) return list[i];
+    }
+    return null;
+  }
+
+  function getResourceCapacity(resourceId) {
+    var r = getResourceObj(resourceId);
+    return (r && Number(r.hours_per_day)) || 8;
+  }
+
+  function getResourceName(resourceId) {
+    var r = getResourceObj(resourceId);
+    return (r && r.name) || '';
+  }
+
+  function getDayBookedHours(resourceId, dateStr, excludeIdsMap) {
+    var dmap = _bookingByResDate[resourceId];
+    if (!dmap) return 0;
+    var list = dmap[dateStr];
+    if (!list || !list.length) return 0;
+    var sum = 0;
+    for (var i = 0; i < list.length; i++) {
+      if (excludeIdsMap && excludeIdsMap[list[i].id]) continue;
+      sum += Number(list[i].hours) || 0;
+    }
+    return Math.round(sum * 10) / 10;
+  }
+
+  function hasLeaveOnDate(resourceId, dateStr) {
+    if (!_allLeave || !_allLeave.length) return false;
+    for (var i = 0; i < _allLeave.length; i++) {
+      if (_allLeave[i].resource_id === resourceId && _allLeave[i].date === dateStr) return true;
+    }
+    return false;
+  }
+
+  function invalidateScheduleApiCaches() {
+    if (window.apiCache) {
+      window.apiCache.invalidatePrefix('/api/schedule-data');
+      window.apiCache.invalidatePrefix('/api/bookings');
+    }
+  }
+
+  /* ---- Schedule Undo Stack ---- */
+  var _scheduleUndoStack = [];
+  var _undoInFlight = false;
+  var _activeUndoToast = null;
+  var _undoOwnerKey = '';
+
+  function currentUndoOwnerKey() {
+    var u = state.user || {};
+    return String(u.id || '') + ':' + String(u.enterprise_id || '');
+  }
+
+  function isMacPlatform() {
+    try {
+      return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function executeUndoEntry(entry) {
+    if (!entry || entry.done || _undoInFlight) return;
+    if (entry.ownerKey && entry.ownerKey !== currentUndoOwnerKey()) {
+      entry.done = true;
+      return;
+    }
+    entry.done = true;
+    _undoInFlight = true;
+    if (entry.toastCtrl && typeof entry.toastCtrl.dismiss === 'function') {
+      entry.toastCtrl.dismiss();
+    }
+    if (_activeUndoToast === entry.toastCtrl) _activeUndoToast = null;
+    try {
+      await entry.undoFn();
+      toast(t('schedule.undone'), 'info');
+    } catch (err) {
+      console.error('[schedule undo] failed:', err);
+      toast(t('schedule.undo_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+      reloadAfterMutation();
+    } finally {
+      _undoInFlight = false;
+    }
+  }
+
+  function pushScheduleUndo(label, undoFn, toastType) {
+    var ownerKey = currentUndoOwnerKey();
+    if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
+      _scheduleUndoStack = [];
+    }
+    _undoOwnerKey = ownerKey;
+    if (_activeUndoToast && typeof _activeUndoToast.dismiss === 'function') {
+      _activeUndoToast.dismiss();
+      _activeUndoToast = null;
+    }
+    var entry = {
+      label: label,
+      undoFn: undoFn,
+      ownerKey: ownerKey,
+      done: false,
+      toastCtrl: null
+    };
+    _scheduleUndoStack.push(entry);
+    if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
+
+    var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
+    entry.toastCtrl = toast(label, toastType || 'success', {
+      actionLabel: t('schedule.undo'),
+      actionHint: hint,
+      duration: 6500,
+      onAction: function () {
+        executeUndoEntry(entry);
+      }
+    });
+    _activeUndoToast = entry.toastCtrl;
+    return entry;
+  }
+
+  function undoLastScheduleAction() {
+    if (_undoInFlight) return false;
+    var ownerKey = currentUndoOwnerKey();
+    while (_scheduleUndoStack.length > 0) {
+      var entry = _scheduleUndoStack.pop();
+      if (entry && !entry.done && (!entry.ownerKey || entry.ownerKey === ownerKey)) {
+        executeUndoEntry(entry);
+        return true;
+      }
+    }
+    return false;
+  }
+  window.undoLastScheduleAction = undoLastScheduleAction;
+
+  /**
+   * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
+   * Applies optimistic clones immediately, recreates contiguous segments on the server,
+   * restores any split_after markers, and syncs real IDs.
+   */
+  async function restoreDeletedBookings(snapshots) {
+    if (!snapshots || !snapshots.length) return;
+    var ridsMap = Object.create(null);
+    var tempClones = snapshots.map(function (b) {
+      ridsMap[b.resource_id] = true;
+      return Object.assign({}, b, {
+        id: nextTempBookingId(),
+        _optimistic: true
+      });
+    });
+    var affectedRids = Object.keys(ridsMap).map(Number);
+    var tempIds = tempClones.map(function (c) { return c.id; });
+
+    _allBookings = _allBookings.concat(tempClones);
+    renderScheduleRowsOptimistic(affectedRids, { highlightIds: tempIds });
+
+    // Group by (resource, project, scope, hours, tentative, notes) + contiguous dates
+    var buckets = Object.create(null);
+    snapshots.forEach(function (b) {
+      var key = [
+        b.resource_id,
+        b.project_id,
+        b.project_scope_id != null ? b.project_scope_id : '',
+        parseFloat(b.hours),
+        b.is_tentative ? 1 : 0,
+        b.notes || ''
+      ].join('|');
+      if (!buckets[key]) buckets[key] = [];
+      buckets[key].push(b);
+    });
+
+    try {
+      var splitRestoreJobs = [];
+      var bucketKeys = Object.keys(buckets);
+      for (var bi = 0; bi < bucketKeys.length; bi++) {
+        var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
+          return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
+        });
+        // Partition into contiguous calendar date segments
+        var segs = [];
+        var curSeg = [list[0]];
+        for (var i = 1; i < list.length; i++) {
+          if (addDaysYmd(list[i - 1].date, 1) === list[i].date) {
+            curSeg.push(list[i]);
+          } else {
+            segs.push(curSeg);
+            curSeg = [list[i]];
+          }
+        }
+        segs.push(curSeg);
+
+        for (var si = 0; si < segs.length; si++) {
+          var seg = segs[si];
+          var first = seg[0];
+          var last = seg[seg.length - 1];
+          var res = await api('/api/bookings', {
+            method: 'POST',
+            body: {
+              resource_id: first.resource_id,
+              project_id: first.project_id,
+              project_scope_id: first.project_scope_id || null,
+              date: first.date,
+              end_date: last.date,
+              hours: first.hours,
+              notes: first.notes || '',
+              is_tentative: first.is_tentative ? 1 : 0,
+              force: true
+            }
+          });
+          var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
+          if (newIds.length === seg.length) {
+            for (var j = 0; j < seg.length; j++) {
+              if (seg[j].split_after === 1 || seg[j].split_after === true) {
+                splitRestoreJobs.push(newIds[j]);
+              }
+            }
+          }
+        }
+      }
+
+      for (var sj = 0; sj < splitRestoreJobs.length; sj++) {
+        await api('/api/bookings/' + splitRestoreJobs[sj], {
+          method: 'PUT',
+          body: { split_after: 1 }
+        });
+      }
+
+      reloadAfterMutation(affectedRids);
+    } catch (err) {
+      // Rollback temp clones on error
+      var tempSet = Object.create(null);
+      tempIds.forEach(function (tid) { tempSet[tid] = true; });
+      _allBookings = _allBookings.filter(function (b) { return !tempSet[b.id]; });
+      renderScheduleRowsOptimistic(affectedRids);
+      throw err;
+    }
+  }
+
   /* --------------------------------------------------
      1. loadSchedule — main render function
      -------------------------------------------------- */
 
 
   /* schedule/02-load-render.js — part of schedule module (bundled into schedule.js) */
+  var _lastHolidaysMap = {};
+
+  function buildResourceUtilHTML(util) {
+    if (!util) return '';
+    var pct = util.pct || 0;
+    var widthPct = Math.min(pct, 100);
+    var tone = pct > 100 ? 'over' : (pct >= 80 ? 'high' : (pct > 0 ? 'ok' : 'idle'));
+    return '<div class="res-util-row" title="' + escAttr(util.booked + 'h / ' + util.capacity + 'h') + '">' +
+      '<div class="res-util-bar"><div class="res-util-fill ' + tone + '" style="width:' + widthPct + '%"></div></div>' +
+      '<span class="res-util-pct ' + tone + '">' + pct + '%</span>' +
+    '</div>';
+  }
+
+  function getCurrentViewDays() {
+    var start = state.scheduleWeekStart || getMonday(new Date());
+    if (state.scheduleView === 'month') {
+      var days = [];
+      for (var w = 0; w < MONTH_WEEKS; w++) {
+        for (var d = 0; d < 7; d++) days.push(addDays(start, w * 7 + d));
+      }
+      return days;
+    }
+    return weekDates(start);
+  }
+
+  function renderCurrentScheduleGrid(days, resources, bookings, leave, hMap, opts) {
+    opts = opts || {};
+    var isMonth = state.scheduleView === 'month';
+
+    var bMap = {};
+    bookings.forEach(function (b) {
+      var key = b.resource_id + '_' + b.date;
+      if (!bMap[key]) bMap[key] = [];
+      bMap[key].push(b);
+    });
+
+    var lMap = {};
+    leave.forEach(function (l) {
+      var key = l.resource_id + '_' + l.date;
+      lMap[key] = l;
+    });
+
+    var filterRes = typeof getFilteredResources === 'function'
+      ? getFilteredResources(resources, days, bMap)
+      : { resources: resources, utilById: Object.create(null) };
+    var visibleResources = filterRes.resources;
+    var utilById = filterRes.utilById;
+
+    var teams = {};
+    visibleResources.forEach(function (r) {
+      var tm = r.team || t('manage.ungrouped');
+      if (!teams[tm]) teams[tm] = [];
+      teams[tm].push(r);
+    });
+
+    var html;
+    if (visibleResources.length === 0 && (resources || []).length > 0) {
+      html = '<div class="sched-empty-state">' +
+        '<p>' + esc(t('schedule.no_filter_match')) + '</p>' +
+        '<button type="button" class="btn btn-outline btn-sm sched-empty-reset">' + esc(t('schedule.filter_clear')) + '</button>' +
+      '</div>';
+    } else if (isMonth) {
+      html = buildMonthView(days, teams, bMap, lMap, hMap, visibleResources, utilById);
+    } else {
+      html = buildHeaderHTML(days, hMap);
+      html += buildBodyHTML(days, teams, bMap, lMap, utilById);
+      html += '</tbody></table>';
+    }
+
+    var grid = document.getElementById('schedule-grid');
+    if (!grid) return;
+
+    var prevScrollTop = grid.scrollTop || 0;
+    var prevScrollLeft = grid.scrollLeft || 0;
+    var monthScrollEl = grid.querySelector('.month-scroll');
+    var prevMonthTop = monthScrollEl ? monthScrollEl.scrollTop : 0;
+    var prevMonthLeft = monthScrollEl ? monthScrollEl.scrollLeft : 0;
+
+    grid.innerHTML = html;
+    grid.style.overflow = isMonth ? 'hidden' : '';
+
+    if (typeof applyProjectSpotlight === 'function') {
+      applyProjectSpotlight();
+    }
+
+    requestAnimationFrame(function () {
+      if (!grid) return;
+      if (isMonth) {
+        var ms = grid.querySelector('.month-scroll');
+        if (ms) {
+          ms.scrollTop = prevMonthTop;
+          ms.scrollLeft = prevMonthLeft;
+        }
+      } else {
+        grid.scrollTop = prevScrollTop;
+        grid.scrollLeft = prevScrollLeft;
+        if (window.innerWidth <= 768 && (opts.changedView || grid._mobileTodayView !== opts.viewKey)) {
+          var today = grid.querySelector('.schedule-table th.today');
+          var firstColumn = grid.querySelector('.schedule-table th:first-child');
+          grid.scrollLeft = today && firstColumn ? Math.max(0, today.offsetLeft - firstColumn.offsetWidth) : 0;
+          grid._mobileTodayView = opts.viewKey;
+        }
+      }
+    });
+  }
+
+  window.rerenderScheduleFromCache = function rerenderScheduleFromCache() {
+    if (state.currentPage !== 'schedule') return;
+    var days = getCurrentViewDays();
+    renderCurrentScheduleGrid(
+      days,
+      state.resources || [],
+      _allBookings || [],
+      _allLeave || [],
+      _lastHolidaysMap || {},
+      { changedView: false, viewKey: _renderedScheduleKey }
+    );
+  };
+
   window.loadSchedule = async function loadSchedule() {
     if (loadSchedule._isLoading) return;
     loadSchedule._isLoading = true;
@@ -262,71 +652,16 @@
     state.resources = resources;
     _allBookings = bookings;
     _allLeave    = leave;
+    _lastHolidaysMap = holidays || {};
     rebuildBookingIndex(bookings);
 
-    var teams = {};
-    resources.forEach(function (r) {
-      var tm = r.team || t('manage.ungrouped');
-      if (!teams[tm]) teams[tm] = [];
-      teams[tm].push(r);
-    });
-
-    var bMap = {};
-    bookings.forEach(function (b) {
-      var key = b.resource_id + '_' + b.date;
-      if (!bMap[key]) bMap[key] = [];
-      bMap[key].push(b);
-    });
-
-    var lMap = {};
-    leave.forEach(function (l) {
-      var key = l.resource_id + '_' + l.date;
-      lMap[key] = l;
-    });
-
-    var hMap = holidays || {};
-    var html;
-
-    if (isMonth) {
-      html = buildMonthView(days, teams, bMap, lMap, hMap, resources);
-    } else {
-      html = buildHeaderHTML(days, hMap);
-      html += buildBodyHTML(days, teams, bMap, lMap);
-      html += '</tbody></table>';
+    if (typeof populateScheduleFilterOptions === 'function') {
+      populateScheduleFilterOptions(resources, bookings);
     }
 
-    var grid = document.getElementById('schedule-grid');
-    /* Preserve scroll position across re-renders (mutations, SSE, SWR). */
-    var prevScrollTop = grid ? grid.scrollTop : 0;
-    var prevScrollLeft = grid ? grid.scrollLeft : 0;
-    var monthScrollEl = grid && grid.querySelector('.month-scroll');
-    var prevMonthTop = monthScrollEl ? monthScrollEl.scrollTop : 0;
-    var prevMonthLeft = monthScrollEl ? monthScrollEl.scrollLeft : 0;
-
-    grid.innerHTML = html;
-    /* Month view: let .month-scroll be the sole scroll container
-       so that sticky headers work correctly. Week view: .schedule-grid
-       itself scrolls. */
-    grid.style.overflow = isMonth ? 'hidden' : '';
-
-    requestAnimationFrame(function () {
-      if (!grid) return;
-      if (isMonth) {
-        var ms = grid.querySelector('.month-scroll');
-        if (ms) {
-          ms.scrollTop = prevMonthTop;
-          ms.scrollLeft = prevMonthLeft;
-        }
-      } else {
-        grid.scrollTop = prevScrollTop;
-        grid.scrollLeft = prevScrollLeft;
-        if (window.innerWidth <= 768 && (changedView || grid._mobileTodayView !== viewKey)) {
-          var today = grid.querySelector('.schedule-table th.today');
-          var firstColumn = grid.querySelector('.schedule-table th:first-child');
-          grid.scrollLeft = today && firstColumn ? Math.max(0, today.offsetLeft - firstColumn.offsetWidth) : 0;
-          grid._mobileTodayView = viewKey;
-        }
-      }
+    renderCurrentScheduleGrid(days, resources, bookings, leave, _lastHolidaysMap, {
+      changedView: changedView,
+      viewKey: viewKey
     });
 
     var addBtn = document.getElementById('btn-add-booking');
@@ -420,9 +755,12 @@
         missing = true;
         return;
       }
+      var util = typeof computeResourceUtilization === 'function'
+        ? computeResourceUtilization(r, days, bMap)
+        : null;
       var rowHtml = isMonth
-        ? buildMonthResourceRow(r, days, bMap, lMap)
-        : buildResourceRow(r, days, bMap, lMap);
+        ? buildMonthResourceRow(r, days, bMap, lMap, util)
+        : buildResourceRow(r, days, bMap, lMap, util);
 
       var sel = isMonth
         ? '.m-day-cell[data-resource="' + rid + '"]'
@@ -436,12 +774,92 @@
       tr.outerHTML = rowHtml;
     });
 
+    if (typeof applyProjectSpotlight === 'function') applyProjectSpotlight();
+
     if (missing) {
       // Missing/new/inactive rows require a fresh complete resource list.
       if (window.apiCache) window.apiCache.invalidate(url);
       scheduleLoadSchedule({ immediate: true });
     }
   };
+
+  /**
+   * Synchronously patch one or more resource rows from local `_allBookings` / `_allLeave`
+   * for zero-latency Optimistic UI updates (drag-move, resize, split, delete, undo).
+   * @param {number|number[]} resourceIds
+   * @param {{ highlightIds?: number[] }} [opts]
+   */
+  function renderScheduleRowsOptimistic(resourceIds, opts) {
+    opts = opts || {};
+    var ids = Array.isArray(resourceIds) ? resourceIds : [resourceIds];
+    var uniq = Object.create(null);
+    ids.forEach(function (id) {
+      var n = Number(id);
+      if (Number.isSafeInteger(n) && n > 0) uniq[n] = true;
+    });
+    var rids = Object.keys(uniq).map(Number);
+    if (!rids.length || state.currentPage !== 'schedule') return;
+
+    rebuildBookingIndex(_allBookings);
+
+    var isMonth = state.scheduleView === 'month';
+    var start = state.scheduleWeekStart || getMonday(new Date());
+    var days;
+    if (isMonth) {
+      days = [];
+      for (var w = 0; w < MONTH_WEEKS; w++) {
+        for (var d = 0; d < 7; d++) days.push(addDays(start, w * 7 + d));
+      }
+    } else {
+      days = weekDates(start);
+    }
+
+    var bMap = {};
+    _allBookings.forEach(function (b) {
+      var key = b.resource_id + '_' + b.date;
+      if (!bMap[key]) bMap[key] = [];
+      bMap[key].push(b);
+    });
+    var lMap = {};
+    _allLeave.forEach(function (l) {
+      lMap[l.resource_id + '_' + l.date] = l;
+    });
+
+    var resources = state.resources || [];
+    rids.forEach(function (rid) {
+      var r = resources.find(function (x) { return x.id === rid; });
+      if (!r) return;
+      var sel = isMonth
+        ? '.m-day-cell[data-resource="' + rid + '"]'
+        : '.booking-cell[data-resource="' + rid + '"]';
+      var cell = document.querySelector(sel);
+      var tr = cell && cell.closest('tr');
+      if (!tr) return;
+      var util = typeof computeResourceUtilization === 'function'
+        ? computeResourceUtilization(r, days, bMap)
+        : null;
+      tr.outerHTML = isMonth
+        ? buildMonthResourceRow(r, days, bMap, lMap, util)
+        : buildResourceRow(r, days, bMap, lMap, util);
+    });
+
+    if (typeof applyProjectSpotlight === 'function') applyProjectSpotlight();
+
+    var highlightIds = opts.highlightIds;
+    if (highlightIds && highlightIds.length) {
+      highlightIds.forEach(function (bid) {
+        var el = document.querySelector(
+          '.booking-block[data-booking-id="' + bid + '"], .m-booking[data-booking-id="' + bid + '"]'
+        );
+        if (el) {
+          el.classList.add('booking-just-updated');
+          setTimeout(function () {
+            el.classList.remove('booking-just-updated');
+          }, 620);
+        }
+      });
+    }
+  }
 
   /* --------------------------------------------------
      Table header builder
@@ -462,7 +880,7 @@
           holidayHTML = '<br><span class="holiday-marker holiday">' + holiday.name + '</span>';
         }
       }
-      html += '<th class="' + cls.join(' ') + '">' +
+      html += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '">' +
         shortDay(d) + '<br>' + fmtDate(d) + holidayHTML + '</th>';
     });
     html += '</tr></thead><tbody>';
@@ -472,19 +890,31 @@
   /* --------------------------------------------------
      Table body builder
      -------------------------------------------------- */
-  function buildBodyHTML(days, teams, bMap, lMap) {
+  function buildBodyHTML(days, teams, bMap, lMap, utilById) {
     var html = '';
-    var colCount = days.length + 1;
 
     Object.keys(teams).forEach(function (teamName) {
       var members = teams[teamName];
-      html += '<tr class="team-divider"><td>' +
-        '<span class="team-label">' + teamName + '</span></td>';
+      var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
+      var avgPct = 0;
+      if (utilById && members.length) {
+        var sumPct = 0;
+        members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
+        avgPct = Math.round(sumPct / members.length);
+      }
+      html += '<tr class="team-divider is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td>' +
+        '<div class="team-header-inner">' +
+          '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+          '<span class="team-label">' + esc(teamName) + '</span>' +
+          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
+        '</div></td>';
       for (var di = 0; di < days.length; di++) html += '<td></td>';
       html += '</tr>';
-      members.forEach(function (r) {
-        html += buildResourceRow(r, days, bMap, lMap);
-      });
+      if (!collapsed) {
+        members.forEach(function (r) {
+          html += buildResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
+        });
+      }
     });
 
     return html;
@@ -741,7 +1171,7 @@
   /* --------------------------------------------------
      Single resource row
      -------------------------------------------------- */
-  function buildResourceRow(r, days, bMap, lMap) {
+  function buildResourceRow(r, days, bMap, lMap, util) {
     var initial = r.name.charAt(0);
     var avatarHtml = r.avatar
       ? '<img class="resource-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
@@ -751,13 +1181,16 @@
       '<td><div class="resource-cell">' +
         avatarHtml +
         '<div class="resource-info">' +
-          '<div class="resource-name">' + r.name + '</div>' +
-          '<div class="resource-role">' + (r.role || '') + '</div>' +
+          '<div class="resource-name">' + esc(r.name) + '</div>' +
+          '<div class="resource-role">' + esc(r.role || '') + '</div>' +
+          buildResourceUtilHTML(util) +
         '</div>' +
       '</div></td>';
 
     // Detect spans for continuous bar rendering
     var spanInfo = detectSpans(r.id, days, bMap);
+    var canBookRow = typeof canBookForResource === 'function' ? canBookForResource(r.id) : true;
+    var capPerDay = r.hours_per_day || 8;
 
     days.forEach(function (d) {
       var dateStr = fmt(d);
@@ -770,10 +1203,21 @@
       });
       var dayLeave    = lMap[key];
 
+      var totalH = 0;
+      dayBookings.forEach(function (b) { totalH += b.hours; });
+
       var cellCls = 'booking-cell';
       if (isWeekend(d)) cellCls += ' weekend';
+      if (isToday(d)) cellCls += ' today-col';
 
-      html += '<td class="' + cellCls + '" data-resource="' + r.id + '" data-date="' + dateStr + '">';
+      var hintAttr = '';
+      if (canBookRow && !dayLeave && totalH < capPerDay) {
+        var rem = Math.round((capPerDay - totalH) * 10) / 10;
+        var hintText = totalH === 0 ? '+' : ('+ ' + t('schedule.rem_hours', { hours: rem }));
+        hintAttr = ' data-cell-hint="' + escAttr(hintText) + '"';
+      }
+
+      html += '<td class="' + cellCls + '" data-resource="' + r.id + '" data-date="' + dateStr + '"' + hintAttr + '>';
 
       /* leave block */
       if (dayLeave) {
@@ -788,35 +1232,24 @@
       }
 
       /* booking blocks */
-      var totalH = 0;
       dayBookings.forEach(function (b) {
-        totalH += b.hours;
         var tentCls = b.is_tentative ? ' tentative' : '';
+        var syncCls = (b._optimistic || b.id < 0) ? ' booking-syncing' : '';
         var projColor = b.project_color || '#6366F1';
         var bgColor = projColor + '30';
 
         var si = spanInfo[b.id];
         var spanCls = si && si.cls ? ' ' + si.cls : '';
         var showText = si ? si.showText : true;
-        // Only span-start (or solo) gets the left colored border
-        // Solo booking (cls is null) should also have left border and resize handles
         var hasBorderLeft = !si || si.cls === 'span-s' || !si.cls;
         var borderStyle = hasBorderLeft ? 'border-left:3px solid ' + projColor + ';' : '';
 
-        var tooltipLines = [
-          t('schedule.project') + ': ' + b.project_name + (b.client_name ? ' (' + b.client_name + ')' : ''),
-          b.scope_name ? t('schedule.work_scope') + ': ' + b.scope_name : null,
-          t('schedule.hours_label') + ': ' + b.hours + 'h',
-          b.created_by_name ? t('schedule.booker') + ': ' + b.created_by_name : null,
-          b.notes ? t('common.notes') + ': ' + b.notes : null
-        ].filter(Boolean).join('\n');
-
-        html += '<div class="booking-block' + tentCls + spanCls + '"' +
+        html += '<div class="booking-block' + tentCls + spanCls + syncCls + '"' +
           ' style="background:' + bgColor + ';' + borderStyle + '"' +
           ' data-booking-id="' + b.id + '"' +
+          ' data-project-id="' + b.project_id + '"' +
           ' data-resource-id="' + b.resource_id + '"' +
-          ' data-date="' + b.date + '"' +
-          ' title="' + escAttr(tooltipLines) + '">';
+          ' data-date="' + b.date + '">';
 
         if (hasBorderLeft) {
           html += '<div class="resize-handle-left"></div>';
@@ -824,13 +1257,11 @@
         if (showText) {
           var displayProj = b.project_name + (b.scope_name ? ' - ' + b.scope_name : '');
           html += '<span class="booking-hours">' + b.hours + 'h</span> ' +
-            '<span class="booking-project" title="' + escAttr(displayProj + (b.client_name ? ' (' + b.client_name + ')' : '')) + '">' + esc(truncate(displayProj, 25)) + '</span>';
+            '<span class="booking-project">' + esc(truncate(displayProj, 25)) + '</span>';
         }
-        // Show resize handle for end of span or solo booking (cls is null)
         if (!si || si.cls === 'span-e' || !si.cls) {
           html += '<div class="resize-handle"></div>';
         }
-        // Show split handle for span-start and span-middle (split point between days)
         if (si && (si.cls === 'span-s' || si.cls === 'span-m')) {
           html += '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>';
         }
@@ -838,7 +1269,7 @@
       });
 
       if (totalH > 0) {
-        var overCls = totalH > (r.hours_per_day || 8) ? ' overbooked' : '';
+        var overCls = totalH > capPerDay ? ' overbooked' : '';
         html += '<span class="day-total' + overCls + '">' + totalH + 'h</span>';
       }
 
@@ -860,6 +1291,100 @@
 
 
   /* schedule/03-interactions.js — part of schedule module (bundled into schedule.js) */
+
+  function formatDateRangeShort(startYmd, endYmd) {
+    if (!startYmd) return '';
+    if (!endYmd || startYmd === endYmd) return shortYmd(startYmd);
+    return shortYmd(startYmd) + ' – ' + shortYmd(endYmd);
+  }
+
+  function formatTotalHours(hoursPerDay, dayCount) {
+    var total = Math.round((Number(hoursPerDay) || 0) * dayCount * 10) / 10;
+    return total + 'h';
+  }
+
+  function analyzeDatesRisk(resourceId, targetDates, addHours, excludeIdsMap) {
+    var cap = getResourceCapacity(resourceId);
+    var hasLeave = false;
+    var maxHours = 0;
+    for (var i = 0; i < targetDates.length; i++) {
+      var d = targetDates[i];
+      if (hasLeaveOnDate(resourceId, d)) hasLeave = true;
+      var projected = Math.round((getDayBookedHours(resourceId, d, excludeIdsMap) + (Number(addHours) || 0)) * 10) / 10;
+      if (projected > maxHours) maxHours = projected;
+    }
+    return {
+      hasLeave: hasLeave,
+      maxHours: maxHours,
+      capacity: cap,
+      overloaded: maxHours > cap
+    };
+  }
+
+  function createOptimisticBookingsForRange(templateBooking, startYmd, endYmd) {
+    var datesList = listDatesInRange(startYmd, endYmd);
+    var scopeVal = templateBooking.project_scope_id != null ? templateBooking.project_scope_id : null;
+    var created = [];
+    datesList.forEach(function (d) {
+      var exists = _allBookings.some(function (b) {
+        var bScope = b.project_scope_id != null ? b.project_scope_id : null;
+        return b.resource_id === templateBooking.resource_id &&
+               b.project_id === templateBooking.project_id &&
+               b.date === d &&
+               bScope === scopeVal;
+      });
+      if (exists) return;
+      var clone = Object.assign({}, templateBooking, {
+        id: nextTempBookingId(),
+        date: d,
+        split_after: 0,
+        _optimistic: true
+      });
+      _allBookings.push(clone);
+      created.push(clone);
+    });
+    return created;
+  }
+
+  function removeBookingsByIds(ids) {
+    var map = Object.create(null);
+    ids.forEach(function (id) { map[id] = true; });
+    _allBookings = _allBookings.filter(function (b) { return !map[b.id]; });
+  }
+
+  function reconcileOptimisticExtend(rid, tempBookings, res, undoLabel) {
+    var realIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
+    if (realIds.length === tempBookings.length && realIds.length > 0) {
+      for (var i = 0; i < tempBookings.length; i++) {
+        tempBookings[i].id = realIds[i];
+        delete tempBookings[i]._optimistic;
+      }
+      invalidateScheduleApiCaches();
+      renderScheduleRowsOptimistic(rid);
+    } else {
+      reloadAfterMutation(rid);
+    }
+
+    if (realIds.length > 0) {
+      var idsToUndo = realIds.slice();
+      pushScheduleUndo(undoLabel, async function () {
+        var snap = _allBookings.filter(function (b) { return idsToUndo.indexOf(b.id) >= 0; });
+        removeBookingsByIds(idsToUndo);
+        renderScheduleRowsOptimistic(rid);
+        try {
+          await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: idsToUndo } });
+          invalidateScheduleApiCaches();
+        } catch (err) {
+          if (snap.length) _allBookings = _allBookings.concat(snap);
+          renderScheduleRowsOptimistic(rid);
+          throw err;
+        }
+      });
+    } else {
+      toast(undoLabel, 'success');
+    }
+  }
+
   function initResizeBooking(blockElement, booking, startEvent) {
     var isResizing = true;
     var startX = startEvent.clientX; // 记录起始 X 坐标，用于判断向左缩短的意图
@@ -879,11 +1404,13 @@
     if (originalIndex === -1) return; // 安全检查
 
     // ── 2. 找出当前预定块所属的「连续同项目 booking」范围 ──────────
-    // 与 detectSpans / 拖动一致：仅日历连续日，不跨空档/周末桥接
     var resizeSegment = findBookingSpanSegment(booking);
+    var spanStartDate = resizeSegment.length ? resizeSegment[0].date : booking.date;
     var endDate = resizeSegment.length
       ? resizeSegment[resizeSegment.length - 1].date
       : booking.date;
+    var origSpanLen = resizeSegment.length || 1;
+    var projLabel = booking.project_name || '';
 
     // ── 3. 视觉状态：整段连续 booking 一起标 resizing ────────────────
     var resizeIds = (resizeSegment && resizeSegment.length)
@@ -894,7 +1421,7 @@
       if (el) el.classList.add('resizing');
     });
 
-    // 在 overlay 创建之前捕获 booking block 的 offset（相对于 td），overlay 之后 getBoundingClientRect 不可靠
+    // 在 overlay 创建之前捕获 booking block 的 offset（相对于 td）
     var _barTop    = blockElement.offsetTop;
     var _barHeight = blockElement.offsetHeight;
 
@@ -903,9 +1430,9 @@
     overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;cursor:col-resize;user-select:none;';
     document.body.appendChild(overlay);
 
-    // 高亮预览：在目标 cell 内插入与 booking 同高的 bar，而非高亮整个 cell
     var previewCells = [];
-    var lastClientX = startX; // 跟踪鼠标 X 坐标
+    var lastClientX = startX;
+    var lastClientY = startEvent.clientY;
 
     function clearPreview() {
       previewCells.forEach(function (c) {
@@ -924,18 +1451,84 @@
       previewCells.push(cell);
     }
 
+    function updateResizeRightHud(hoverIndex, shrinkIntent, x, y) {
+      var isShrink = hoverIndex < originalIndex || (hoverIndex === originalIndex && shrinkIntent);
+      if (hoverIndex > originalIndex) {
+        var delta = hoverIndex - originalIndex;
+        var newLen = origSpanLen + delta;
+        var newEnd = dates[hoverIndex];
+        var addedDates = dates.slice(originalIndex + 1, hoverIndex + 1);
+        var risk = analyzeDatesRisk(booking.resource_id, addedDates, booking.hours);
+        var warn = '';
+        var warnIsError = false;
+        var tone = 'extend';
+        if (risk.hasLeave) {
+          warn = t('schedule.hud_leave_conflict');
+          warnIsError = true;
+          tone = 'warn';
+        } else if (risk.overloaded) {
+          warn = t('schedule.hud_overload', { max: risk.maxHours, cap: risk.capacity });
+          tone = 'warn';
+        }
+        dragHud.show({
+          tone: tone,
+          badge: t('schedule.hud_extend') + ' +' + delta + t('schedule.days'),
+          title: formatDateRangeShort(spanStartDate, newEnd),
+          sub: newLen + t('schedule.days') + ' · ' + formatTotalHours(booking.hours, newLen) + (projLabel ? ' · ' + projLabel : ''),
+          warn: warn,
+          warnIsError: warnIsError,
+          x: x,
+          y: y
+        });
+      } else if (isShrink) {
+        if (hoverIndex === originalIndex && endDate === booking.date && origSpanLen === 1) {
+          dragHud.show({
+            tone: 'shrink',
+            badge: t('schedule.hud_shrink') + ' -1' + t('schedule.days'),
+            title: t('schedule.hud_will_delete'),
+            sub: shortYmd(booking.date) + (projLabel ? ' · ' + projLabel : ''),
+            x: x,
+            y: y
+          });
+        } else {
+          var hoverDate = dates[hoverIndex];
+          var removedCount = resizeSegment.filter(function (b) { return b.date > hoverDate; }).length;
+          var remainLen = Math.max(0, origSpanLen - removedCount);
+          var titleStr = remainLen > 0
+            ? formatDateRangeShort(spanStartDate, hoverDate)
+            : t('schedule.hud_will_delete');
+          dragHud.show({
+            tone: 'shrink',
+            badge: removedCount > 0 ? (t('schedule.hud_shrink') + ' -' + removedCount + t('schedule.days')) : t('schedule.hud_shrink'),
+            title: titleStr,
+            sub: remainLen > 0
+              ? (remainLen + t('schedule.days') + ' · ' + formatTotalHours(booking.hours, remainLen) + (projLabel ? ' · ' + projLabel : ''))
+              : (projLabel || ''),
+            x: x,
+            y: y
+          });
+        }
+      } else {
+        dragHud.show({
+          tone: 'create',
+          badge: origSpanLen + t('schedule.days'),
+          title: formatDateRangeShort(spanStartDate, endDate),
+          sub: formatTotalHours(booking.hours, origSpanLen) + (projLabel ? ' · ' + projLabel : ''),
+          x: x,
+          y: y
+        });
+      }
+    }
+
     function applyPreview(hoverIndex, isShrinkIntent) {
       clearPreview();
       var isShrink = hoverIndex < originalIndex || (hoverIndex === originalIndex && isShrinkIntent);
-      if (hoverIndex === originalIndex && !isShrinkIntent) return; // 没有变化，不高亮
+      if (hoverIndex === originalIndex && !isShrinkIntent) return;
 
       if (isShrink && hoverIndex === originalIndex) {
-        // 向左缩短但还在同一格子（视图边界），高亮当前格子表示将被删除
         var c = dateMap[dates[originalIndex]];
         if (c) addBar(c, true);
       } else {
-        // 延长：高亮 originalIndex+1 到 hoverIndex（新增的天）
-        // 缩短：高亮 hoverIndex+1 到 originalIndex（将被删除的天）
         var lo = isShrink ? hoverIndex + 1 : originalIndex + 1;
         var hi = isShrink ? originalIndex  : hoverIndex;
         for (var i = lo; i <= hi; i++) {
@@ -946,7 +1539,9 @@
     }
 
     var currentHoverIndex = originalIndex;
-    var isShrinkIntent = false; // 跟踪用户是否有向左缩短的意图
+    var isShrinkIntent = false;
+
+    updateResizeRightHud(originalIndex, false, lastClientX, lastClientY);
 
     // ── 4. mousemove：用 elementFromPoint 追踪悬停格（rAF 节流）───
     var _rafRight = null;
@@ -954,60 +1549,63 @@
       if (!isResizing) return;
       e.preventDefault();
       lastClientX = e.clientX;
-      // 检测向左缩短意图：鼠标向左移动超过 30px
+      lastClientY = e.clientY;
       isShrinkIntent = e.clientX < startX - 30;
 
       if (_rafRight) return;
       _rafRight = requestAnimationFrame(function () {
         _rafRight = null;
 
-        edgeAutoScroll(e.clientX, e.clientY);
+        edgeAutoScroll(lastClientX, lastClientY);
 
-        // 暂时隐藏遮罩以穿透取到下方元素
         overlay.style.pointerEvents = 'none';
-        var el = document.elementFromPoint(e.clientX, e.clientY);
+        var el = document.elementFromPoint(lastClientX, lastClientY);
         overlay.style.pointerEvents = '';
 
-        if (!el) return;
-        var cell = el.closest('.booking-cell, .m-day-cell');
-        if (!cell) return;
-
-        // 必须是同一资源
-        if (parseInt(cell.dataset.resource, 10) !== booking.resource_id) return;
-
-        var hoverDate = cell.dataset.date;
-        var hoverIndex = dates.indexOf(hoverDate);
-        if (hoverIndex === -1) return;
-
-        // 更新预览（即使 hoverIndex 没变，但 isShrinkIntent 可能变了）
-        if (hoverIndex !== currentHoverIndex || isShrinkIntent) {
-          currentHoverIndex = hoverIndex;
-          applyPreview(hoverIndex, isShrinkIntent);
+        if (el) {
+          var cell = el.closest('.booking-cell, .m-day-cell');
+          if (cell && parseInt(cell.dataset.resource, 10) === booking.resource_id) {
+            var hoverDate = cell.dataset.date;
+            var hoverIndex = dates.indexOf(hoverDate);
+            if (hoverIndex !== -1 && (hoverIndex !== currentHoverIndex || isShrinkIntent)) {
+              currentHoverIndex = hoverIndex;
+              applyPreview(hoverIndex, isShrinkIntent);
+            }
+          }
         }
+
+        updateResizeRightHud(currentHoverIndex, isShrinkIntent, lastClientX, lastClientY);
       });
     }
 
-    // ── 5. mouseup：执行实际操作 ───────────────────────────────────
+    // ── 5. mouseup：乐观更新 + 撤销 ─────────────────────────────────
     function handleMouseUp(e) {
       if (!isResizing) return;
       cleanup();
-      suppressNextClick(); // prevent post-drag click from opening edit modal
+      suppressNextClick();
 
-      // 检查是否有实际移动：要么 index 变化，要么鼠标向左移动了足够距离
-      var movedLeft = e.clientX < startX - 30; // 向左移动超过 30px
+      var movedLeft = e.clientX < startX - 30;
       var hasMoved = currentHoverIndex !== originalIndex || movedLeft;
+      if (!hasMoved) return;
 
-      if (!hasMoved) return; // 没有移动，不操作
+      var rid = booking.resource_id;
 
       if (currentHoverIndex > originalIndex) {
-        // ── 向右：延长 —— 一次 POST date~end_date ──
+        // ── 向右：延长（乐观插入 + 撤销）──
         var extendStart = dates[originalIndex + 1];
         var extendEnd = dates[currentHoverIndex];
         if (!extendStart || !extendEnd) return;
+
+        var tempBookings = createOptimisticBookingsForRange(booking, extendStart, extendEnd);
+        var tempIds = tempBookings.map(function (b) { return b.id; });
+        if (tempIds.length) {
+          renderScheduleRowsOptimistic(rid, { highlightIds: tempIds });
+        }
+
         (window.apiBookingWithConflictConfirm || api)('/api/bookings', {
           method: 'POST',
           body: {
-            resource_id: booking.resource_id,
+            resource_id: rid,
             project_id: booking.project_id,
             project_scope_id: booking.project_scope_id || null,
             date: extendStart,
@@ -1017,23 +1615,28 @@
             is_tentative: booking.is_tentative ? 1 : 0
           }
         })
-          .then(function () {
-            toast(t('schedule.booking_extended'), 'success');
-            reloadAfterMutation(booking.resource_id);
+          .then(function (res) {
+            var count = (res && Array.isArray(res.ids) && res.ids.length) || tempIds.length || 1;
+            var label = t('schedule.extended_days', { days: count });
+            reconcileOptimisticExtend(rid, tempBookings, res, label);
           })
           .catch(function (err) {
-            toast(t('schedule.extend_failed') + (err.message ? ': ' + err.message : ''), 'error');
+            if (tempIds.length) {
+              removeBookingsByIds(tempIds);
+              renderScheduleRowsOptimistic(rid);
+            }
+            toast(t('schedule.extend_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
           });
 
       } else {
-        // ── 向左：缩短 —— 批量 DELETE ──
+        // ── 向左：缩短（乐观移除 + 撤销）──
         var hoverDate = dates[currentHoverIndex];
         var toDelete;
 
         if (currentHoverIndex === originalIndex && movedLeft) {
           if (endDate === booking.date) {
             toDelete = _allBookings.filter(function (b) {
-              if (b.resource_id !== booking.resource_id) return false;
+              if (b.resource_id !== rid) return false;
               if (b.project_id  !== booking.project_id)  return false;
               return b.date === booking.date;
             });
@@ -1043,7 +1646,7 @@
           }
         } else {
           toDelete = _allBookings.filter(function (b) {
-            if (b.resource_id !== booking.resource_id) return false;
+            if (b.resource_id !== rid) return false;
             if (b.project_id  !== booking.project_id)  return false;
             if (b.date <= hoverDate || b.date > endDate) return false;
             if (b.split_after === 1 || b.split_after === true) return false;
@@ -1055,14 +1658,24 @@
           toast(t('schedule.booking_shortened'), 'info');
           return;
         }
-        var delIds = toDelete.map(function (b) { return b.id; });
+
+        var snapshots = toDelete.map(function (b) { return Object.assign({}, b); });
+        var delIds = snapshots.map(function (b) { return b.id; });
+        removeBookingsByIds(delIds);
+        renderScheduleRowsOptimistic(rid);
+
         api('/api/bookings/batch-delete', { method: 'POST', body: { ids: delIds } })
           .then(function () {
-            toast(t('schedule.booking_shortened'), 'success');
-            reloadAfterMutation(booking.resource_id);
+            invalidateScheduleApiCaches();
+            var label = t('schedule.shortened_days', { days: snapshots.length });
+            pushScheduleUndo(label, function () {
+              return restoreDeletedBookings(snapshots);
+            });
           })
           .catch(function (err) {
-            toast(t('schedule.shorten_failed') + (err.message ? ': ' + err.message : ''), 'error');
+            _allBookings = _allBookings.concat(snapshots);
+            renderScheduleRowsOptimistic(rid);
+            toast(t('schedule.shorten_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
           });
       }
     }
@@ -1070,6 +1683,7 @@
     // ── 6. 清理函数 ────────────────────────────────────────────────
     function cleanup() {
       isResizing = false;
+      dragHud.hide();
       if (_rafRight) { cancelAnimationFrame(_rafRight); _rafRight = null; }
       clearPreview();
       resizeIds.forEach(function (id) {
@@ -1111,27 +1725,24 @@
     var dates = Object.keys(dateMap).sort();
 
     // 2. 找出该 booking 所属连续段的最早日期（左侧锚点）
-    // 与 detectSpans / 拖动一致：仅日历连续日，不跨空档/周末桥接
     var groupSegment = findBookingSpanSegment(booking);
     if (!groupSegment || groupSegment.length === 0) groupSegment = [booking];
 
-    // 段的最早日期为左侧锚点
     var startDate = groupSegment[0].date;
+    var spanEndDate = groupSegment[groupSegment.length - 1].date;
+    var origSpanLen = groupSegment.length;
+    var projLabel = booking.project_name || '';
     var originalIndex = dates.indexOf(startDate);
 
-    // 如果 startDate 在视图外（跨周边界），找到视图内第一个可见的日期作为锚点
     if (originalIndex === -1) {
-      // 找出 groupSegment 中在当前视图内的第一个日期
-      var firstVisibleDate = null;
       for (var gi = 0; gi < groupSegment.length; gi++) {
         var idx = dates.indexOf(groupSegment[gi].date);
         if (idx !== -1) {
-          firstVisibleDate = groupSegment[gi].date;
           originalIndex = idx;
           break;
         }
       }
-      if (originalIndex === -1) return; // 整个 span 都不在视图中
+      if (originalIndex === -1) return;
     }
 
     // 3. 视觉状态：整段标 resizing
@@ -1141,7 +1752,6 @@
       if (el) el.classList.add('resizing');
     });
 
-    // overlay 之前捕获 offset（overlay 覆盖后 getBoundingClientRect 不可靠）
     var _barTopL    = blockElement.offsetTop;
     var _barHeightL = blockElement.offsetHeight;
 
@@ -1165,11 +1775,10 @@
       cell.appendChild(bar);
       previewCells.push(cell);
     }
-    // 左侧预览：左拖（延长）高亮新增的天；右拖（缩短）高亮将被删除的天
     function applyPreview(hoverIndex) {
       clearPreview();
       if (hoverIndex === originalIndex) return;
-      var isShrink = hoverIndex > originalIndex; // 右拖 = 缩短
+      var isShrink = hoverIndex > originalIndex;
       var lo = isShrink ? originalIndex : hoverIndex;
       var hi = isShrink ? hoverIndex - 1 : originalIndex - 1;
       for (var i = lo; i <= hi; i++) {
@@ -1178,50 +1787,121 @@
       }
     }
 
+    function updateResizeLeftHud(hoverIndex, x, y) {
+      if (hoverIndex < originalIndex) {
+        var delta = originalIndex - hoverIndex;
+        var newStart = dates[hoverIndex];
+        var newLen = origSpanLen + delta;
+        var addedDates = dates.slice(hoverIndex, originalIndex);
+        var risk = analyzeDatesRisk(booking.resource_id, addedDates, booking.hours);
+        var warn = '';
+        var warnIsError = false;
+        var tone = 'extend';
+        if (risk.hasLeave) {
+          warn = t('schedule.hud_leave_conflict');
+          warnIsError = true;
+          tone = 'warn';
+        } else if (risk.overloaded) {
+          warn = t('schedule.hud_overload', { max: risk.maxHours, cap: risk.capacity });
+          tone = 'warn';
+        }
+        dragHud.show({
+          tone: tone,
+          badge: t('schedule.hud_extend') + ' +' + delta + t('schedule.days'),
+          title: formatDateRangeShort(newStart, spanEndDate),
+          sub: newLen + t('schedule.days') + ' · ' + formatTotalHours(booking.hours, newLen) + (projLabel ? ' · ' + projLabel : ''),
+          warn: warn,
+          warnIsError: warnIsError,
+          x: x,
+          y: y
+        });
+      } else if (hoverIndex > originalIndex) {
+        var hoverDate = dates[hoverIndex];
+        var removedCount = groupSegment.filter(function (b) { return b.date >= startDate && b.date < hoverDate; }).length;
+        var remainLen = Math.max(0, origSpanLen - removedCount);
+        var titleStr = remainLen > 0
+          ? formatDateRangeShort(hoverDate, spanEndDate)
+          : t('schedule.hud_will_delete');
+        dragHud.show({
+          tone: 'shrink',
+          badge: removedCount > 0 ? (t('schedule.hud_shrink') + ' -' + removedCount + t('schedule.days')) : t('schedule.hud_shrink'),
+          title: titleStr,
+          sub: remainLen > 0
+            ? (remainLen + t('schedule.days') + ' · ' + formatTotalHours(booking.hours, remainLen) + (projLabel ? ' · ' + projLabel : ''))
+            : (projLabel || ''),
+          x: x,
+          y: y
+        });
+      } else {
+        dragHud.show({
+          tone: 'create',
+          badge: origSpanLen + t('schedule.days'),
+          title: formatDateRangeShort(startDate, spanEndDate),
+          sub: formatTotalHours(booking.hours, origSpanLen) + (projLabel ? ' · ' + projLabel : ''),
+          x: x,
+          y: y
+        });
+      }
+    }
+
     var currentHoverIndex = originalIndex;
+    var lastX = startEvent.clientX;
+    var lastY = startEvent.clientY;
+    updateResizeLeftHud(originalIndex, lastX, lastY);
 
     // 4. mousemove（rAF 节流）
     var _rafLeft = null;
     function handleMouseMove(e) {
       if (!isResizing) return;
       e.preventDefault();
+      lastX = e.clientX;
+      lastY = e.clientY;
       if (_rafLeft) return;
       _rafLeft = requestAnimationFrame(function () {
         _rafLeft = null;
-        edgeAutoScroll(e.clientX, e.clientY);
+        edgeAutoScroll(lastX, lastY);
         overlay.style.pointerEvents = 'none';
-        var el = document.elementFromPoint(e.clientX, e.clientY);
+        var el = document.elementFromPoint(lastX, lastY);
         overlay.style.pointerEvents = '';
-        if (!el) return;
-        var cell = el.closest('.booking-cell, .m-day-cell');
-        if (!cell) return;
-        if (parseInt(cell.dataset.resource, 10) !== booking.resource_id) return;
-        var hoverDate = cell.dataset.date;
-        var hoverIndex = dates.indexOf(hoverDate);
-        if (hoverIndex === -1) return;
-        if (hoverIndex !== currentHoverIndex) {
-          currentHoverIndex = hoverIndex;
-          applyPreview(hoverIndex);
+        if (el) {
+          var cell = el.closest('.booking-cell, .m-day-cell');
+          if (cell && parseInt(cell.dataset.resource, 10) === booking.resource_id) {
+            var hoverDate = cell.dataset.date;
+            var hoverIndex = dates.indexOf(hoverDate);
+            if (hoverIndex !== -1 && hoverIndex !== currentHoverIndex) {
+              currentHoverIndex = hoverIndex;
+              applyPreview(hoverIndex);
+            }
+          }
         }
+        updateResizeLeftHud(currentHoverIndex, lastX, lastY);
       });
     }
 
-    // 5. mouseup
-    function handleMouseUp(e) {
+    // 5. mouseup（乐观更新 + 撤销）
+    function handleMouseUp() {
       if (!isResizing) return;
       cleanup();
-      suppressNextClick(); // prevent post-drag click from opening edit modal
+      suppressNextClick();
       if (currentHoverIndex === originalIndex) return;
 
+      var rid = booking.resource_id;
+
       if (currentHoverIndex < originalIndex) {
-        // 左拖：延长 —— 一次 POST 覆盖新日期区间
         var leftStart = dates[currentHoverIndex];
         var leftEnd = dates[originalIndex - 1];
         if (!leftStart || !leftEnd) return;
+
+        var tempBookings = createOptimisticBookingsForRange(booking, leftStart, leftEnd);
+        var tempIds = tempBookings.map(function (b) { return b.id; });
+        if (tempIds.length) {
+          renderScheduleRowsOptimistic(rid, { highlightIds: tempIds });
+        }
+
         (window.apiBookingWithConflictConfirm || api)('/api/bookings', {
           method: 'POST',
           body: {
-            resource_id: booking.resource_id,
+            resource_id: rid,
             project_id: booking.project_id,
             project_scope_id: booking.project_scope_id || null,
             date: leftStart,
@@ -1231,19 +1911,23 @@
             is_tentative: booking.is_tentative ? 1 : 0
           }
         })
-          .then(function () {
-            toast(t('schedule.booking_extended'), 'success');
-            reloadAfterMutation(booking.resource_id);
+          .then(function (res) {
+            var count = (res && Array.isArray(res.ids) && res.ids.length) || tempIds.length || 1;
+            var label = t('schedule.extended_days', { days: count });
+            reconcileOptimisticExtend(rid, tempBookings, res, label);
           })
           .catch(function (err) {
-            toast(t('schedule.extend_failed') + (err.message ? ': ' + err.message : ''), 'error');
+            if (tempIds.length) {
+              removeBookingsByIds(tempIds);
+              renderScheduleRowsOptimistic(rid);
+            }
+            toast(t('schedule.extend_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
           });
 
       } else {
-        // 右拖：缩短 —— 批量 DELETE
         var hoverDateL = dates[currentHoverIndex];
         var toDeleteL = _allBookings.filter(function (b) {
-          if (b.resource_id !== booking.resource_id) return false;
+          if (b.resource_id !== rid) return false;
           if (b.project_id  !== booking.project_id)  return false;
           if (b.date >= startDate && b.date < hoverDateL) {
             if (b.split_after === 1 || b.split_after === true) return false;
@@ -1255,16 +1939,27 @@
           toast(t('schedule.booking_shortened'), 'info');
           return;
         }
+
+        var snapshotsL = toDeleteL.map(function (b) { return Object.assign({}, b); });
+        var delIdsL = snapshotsL.map(function (b) { return b.id; });
+        removeBookingsByIds(delIdsL);
+        renderScheduleRowsOptimistic(rid);
+
         api('/api/bookings/batch-delete', {
           method: 'POST',
-          body: { ids: toDeleteL.map(function (b) { return b.id; }) }
+          body: { ids: delIdsL }
         })
           .then(function () {
-            toast(t('schedule.booking_shortened'), 'success');
-            reloadAfterMutation(booking.resource_id);
+            invalidateScheduleApiCaches();
+            var label = t('schedule.shortened_days', { days: snapshotsL.length });
+            pushScheduleUndo(label, function () {
+              return restoreDeletedBookings(snapshotsL);
+            });
           })
           .catch(function (err) {
-            toast(t('schedule.shorten_failed') + (err.message ? ': ' + err.message : ''), 'error');
+            _allBookings = _allBookings.concat(snapshotsL);
+            renderScheduleRowsOptimistic(rid);
+            toast(t('schedule.shorten_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
           });
       }
     }
@@ -1272,6 +1967,7 @@
     // 6. 清理
     function cleanup() {
       isResizing = false;
+      dragHud.hide();
       if (_rafLeft) { cancelAnimationFrame(_rafLeft); _rafLeft = null; }
       clearPreview();
       resizeIdsLeft.forEach(function (id) {
@@ -1294,34 +1990,36 @@
   }
 
   /* --------------------------------------------------
-     Move booking (drag entire task left/right)
+     Move / Reassign / Alt-Copy booking (drag across dates & people)
      -------------------------------------------------- */
   function initMoveBooking(blockElement, booking, startEvent) {
     var isMoving = true;
+    var origRid = booking.resource_id;
 
-    // 1. Collect all date cells for this resource
     var scheduleGrid = document.getElementById('schedule-grid');
-    var selector = '.booking-cell[data-resource="' + booking.resource_id +
-      '"], .m-day-cell[data-resource="' + booking.resource_id + '"]';
-    var allCells = Array.prototype.slice.call(scheduleGrid.querySelectorAll(selector));
-    var dateMap = {};
-    allCells.forEach(function (c) { dateMap[c.dataset.date] = c; });
-    var dates = Object.keys(dateMap).sort();
+    function getDateMapForResource(rid) {
+      var sel = '.booking-cell[data-resource="' + rid + '"], .m-day-cell[data-resource="' + rid + '"]';
+      var cells = Array.prototype.slice.call(scheduleGrid.querySelectorAll(sel));
+      var map = {};
+      cells.forEach(function (c) { map[c.dataset.date] = c; });
+      return map;
+    }
+
+    var origDateMap = getDateMapForResource(origRid);
+    var dates = Object.keys(origDateMap).sort();
 
     var anchorIndex = dates.indexOf(booking.date);
     if (anchorIndex === -1) return;
 
-    // 2. Contiguous visual span only (matches detectSpans / splitBooking).
-    //    Do NOT bridge gaps/weekends with diff<=3 — that wrongly joins separate
-    //    same-project periods and makes both segments drag together.
+    // Contiguous visual span only
     var groupSegment = findBookingSpanSegment(booking);
     if (!groupSegment || groupSegment.length === 0) groupSegment = [booking];
 
-    // Ids currently being moved — excluded from conflict checks
     var movingIds = {};
     groupSegment.forEach(function (b) { movingIds[b.id] = true; });
+    var projLabel = booking.project_name || '';
 
-    // 3. Visual state
+    // Visual state
     groupSegment.forEach(function (b) {
       var el = scheduleGrid.querySelector('[data-booking-id="' + b.id + '"]');
       if (el) el.classList.add('moving');
@@ -1331,14 +2029,18 @@
     overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;cursor:grabbing;user-select:none;';
     document.body.appendChild(overlay);
 
-    // Preview highlight: only the days of this span (not a filled range across gaps)
     var previewCells = [];
     function clearPreview() {
-      previewCells.forEach(function (c) { c.classList.remove('move-preview'); });
+      previewCells.forEach(function (c) {
+        c.classList.remove('move-preview', 'copy-preview');
+      });
       previewCells = [];
     }
-    function applyPreview(delta) {
+
+    function applyPreview(delta, targetRid, copyMode) {
       clearPreview();
+      var targetMap = targetRid === origRid ? origDateMap : getDateMapForResource(targetRid);
+      var previewCls = copyMode ? 'copy-preview' : 'move-preview';
       var anyOutOfView = false;
       groupSegment.forEach(function (b) {
         var oldIdx = dates.indexOf(b.date);
@@ -1348,62 +2050,194 @@
           anyOutOfView = true;
           return;
         }
-        var c = dateMap[dates[newIdx]];
+        var c = targetMap[dates[newIdx]];
         if (c) {
-          c.classList.add('move-preview');
+          c.classList.add(previewCls);
           previewCells.push(c);
         }
       });
       return !anyOutOfView;
     }
 
-    var currentDelta = 0;
+    function updateMoveHud(delta, targetRid, copyMode, x, y) {
+      var firstOrig = groupSegment[0].date;
+      var lastOrig = groupSegment[groupSegment.length - 1].date;
+      var newFirst = addDaysYmd(firstOrig, delta);
+      var newLast = addDaysYmd(lastOrig, delta);
+      var spanLen = groupSegment.length;
+      var isReassign = targetRid !== origRid;
+      var targetName = getResourceName(targetRid);
+      var subParts = [spanLen + t('schedule.days') + ' · ' + formatTotalHours(booking.hours, spanLen)];
+      if (projLabel) subParts.push(projLabel);
+      if (isReassign && targetName) subParts.push('→ ' + targetName);
+      var subText = subParts.join(' · ');
 
-    // 4. mousemove: track hover cell via elementFromPoint（rAF 节流）
+      if (delta === 0 && !isReassign) {
+        dragHud.show({
+          tone: copyMode ? 'create' : 'create',
+          badge: copyMode ? t('schedule.hud_copy') : t('schedule.hud_unchanged'),
+          title: formatDateRangeShort(firstOrig, lastOrig),
+          sub: subText,
+          x: x,
+          y: y
+        });
+        return;
+      }
+
+      var deltaStr = delta !== 0 ? ((delta > 0 ? '+' : '') + delta + t('schedule.days')) : '';
+      var badgeText;
+      if (copyMode) {
+        badgeText = t('schedule.hud_copy') + (deltaStr ? ' ' + deltaStr : '');
+      } else if (isReassign) {
+        badgeText = t('schedule.hud_reassign') + (deltaStr ? ' ' + deltaStr : '');
+      } else {
+        badgeText = t('schedule.hud_move') + ' ' + deltaStr;
+      }
+
+      var outOfView = groupSegment.some(function (b) {
+        var oldIdx = dates.indexOf(b.date);
+        if (oldIdx === -1) return true;
+        var newIdx = oldIdx + delta;
+        return newIdx < 0 || newIdx >= dates.length;
+      });
+
+      if (outOfView) {
+        dragHud.show({
+          tone: 'error',
+          badge: badgeText,
+          title: formatDateRangeShort(newFirst, newLast),
+          sub: subText,
+          warn: t('schedule.hud_out_of_view'),
+          warnIsError: true,
+          x: x,
+          y: y
+        });
+        return;
+      }
+
+      var targetDates = groupSegment.map(function (b) { return addDaysYmd(b.date, delta); });
+      var excludeMap = copyMode ? null : movingIds;
+      var hasDup = targetDates.some(function (nd) {
+        return _allBookings.some(function (other) {
+          return other.resource_id === targetRid &&
+                 other.project_id === booking.project_id &&
+                 other.date === nd &&
+                 (!excludeMap || !excludeMap[other.id]);
+        });
+      });
+
+      var risk = analyzeDatesRisk(targetRid, targetDates, booking.hours, excludeMap);
+      var tone = copyMode ? 'create' : 'move';
+      var warn = '';
+      var warnIsError = false;
+      if (hasDup) {
+        tone = 'error';
+        warn = t('schedule.hud_dup_conflict');
+        warnIsError = true;
+      } else if (risk.hasLeave) {
+        tone = 'warn';
+        warn = t('schedule.hud_leave_conflict');
+        warnIsError = true;
+      } else if (risk.overloaded) {
+        tone = 'warn';
+        warn = t('schedule.hud_overload', { max: risk.maxHours, cap: risk.capacity });
+      }
+
+      dragHud.show({
+        tone: tone,
+        badge: badgeText,
+        title: isReassign && targetName
+          ? (targetName + ' · ' + formatDateRangeShort(newFirst, newLast))
+          : formatDateRangeShort(newFirst, newLast),
+        sub: subText,
+        warn: warn,
+        warnIsError: warnIsError,
+        x: x,
+        y: y
+      });
+    }
+
+    var currentDelta = 0;
+    var currentTargetRid = origRid;
+    var isCopyMode = !!(startEvent && startEvent.altKey);
+    var lastX = startEvent.clientX;
+    var lastY = startEvent.clientY;
+    overlay.style.cursor = isCopyMode ? 'copy' : 'grabbing';
+    updateMoveHud(0, origRid, isCopyMode, lastX, lastY);
+
+    // 4. mousemove: track hover cell across dates AND people (rAF throttled)
     var _rafMove = null;
     function handleMouseMove(e) {
       if (!isMoving) return;
       e.preventDefault();
+      lastX = e.clientX;
+      lastY = e.clientY;
+      var nextCopy = !!e.altKey;
+      if (nextCopy !== isCopyMode) {
+        isCopyMode = nextCopy;
+        overlay.style.cursor = isCopyMode ? 'copy' : 'grabbing';
+        applyPreview(currentDelta, currentTargetRid, isCopyMode);
+      }
       if (_rafMove) return;
       _rafMove = requestAnimationFrame(function () {
         _rafMove = null;
 
-        edgeAutoScroll(e.clientX, e.clientY);
+        edgeAutoScroll(lastX, lastY);
 
         overlay.style.pointerEvents = 'none';
-        var el = document.elementFromPoint(e.clientX, e.clientY);
+        var el = document.elementFromPoint(lastX, lastY);
         overlay.style.pointerEvents = '';
 
-        if (!el) return;
-        var cell = el.closest('.booking-cell, .m-day-cell');
-        if (!cell) return;
-        if (parseInt(cell.dataset.resource, 10) !== booking.resource_id) return;
-
-        var hoverDate  = cell.dataset.date;
-        var hoverIndex = dates.indexOf(hoverDate);
-        if (hoverIndex === -1) return;
-
-        var delta = hoverIndex - anchorIndex;
-        if (delta !== currentDelta) {
-          currentDelta = delta;
-          applyPreview(delta);
+        if (el) {
+          var cell = el.closest('.booking-cell, .m-day-cell');
+          if (cell) {
+            var candRid = parseInt(cell.dataset.resource, 10);
+            var hoverDate  = cell.dataset.date;
+            var hoverIndex = dates.indexOf(hoverDate);
+            if (candRid && hoverIndex !== -1 && (candRid === origRid || canBookForResource(candRid))) {
+              var delta = hoverIndex - anchorIndex;
+              if (delta !== currentDelta || candRid !== currentTargetRid) {
+                currentDelta = delta;
+                currentTargetRid = candRid;
+                applyPreview(currentDelta, currentTargetRid, isCopyMode);
+              }
+            }
+          }
         }
+
+        updateMoveHud(currentDelta, currentTargetRid, isCopyMode, lastX, lastY);
       });
     }
 
-    // 5. mouseup: execute move
+    function handleAltKeyChange(e) {
+      if (!isMoving) return;
+      if (e.key === 'Alt') {
+        var nextCopy = e.type === 'keydown';
+        if (nextCopy !== isCopyMode) {
+          isCopyMode = nextCopy;
+          overlay.style.cursor = isCopyMode ? 'copy' : 'grabbing';
+          applyPreview(currentDelta, currentTargetRid, isCopyMode);
+          updateMoveHud(currentDelta, currentTargetRid, isCopyMode, lastX, lastY);
+        }
+      }
+    }
+
+    // 5. mouseup: execute optimistic move / reassign / Alt-copy + undo
     function handleMouseUp() {
       if (!isMoving) return;
+      var appliedDelta = currentDelta;
+      var targetRid = currentTargetRid;
+      var copyMode = isCopyMode;
       cleanup();
-      suppressNextClick(); // prevent post-drag click from opening edit modal
+      suppressNextClick();
 
-      if (currentDelta === 0) return;
+      var isReassign = targetRid !== origRid;
+      if (appliedDelta === 0 && !isReassign) return;
 
-      // Every booking in the span must land on a visible date
       var outOfView = groupSegment.some(function (b) {
         var oldIdx = dates.indexOf(b.date);
         if (oldIdx === -1) return true;
-        var newIdx = oldIdx + currentDelta;
+        var newIdx = oldIdx + appliedDelta;
         return newIdx < 0 || newIdx >= dates.length;
       });
       if (outOfView) {
@@ -1411,18 +2245,18 @@
         return;
       }
 
-      // Check for conflicts before moving (ignore other days of the same span)
+      var excludeMap = copyMode ? null : movingIds;
       var conflictDates = [];
       groupSegment.forEach(function (b) {
         var oldIdx = dates.indexOf(b.date);
-        var newIdx = oldIdx + currentDelta;
+        var newIdx = oldIdx + appliedDelta;
         if (newIdx >= 0 && newIdx < dates.length) {
           var newDate = dates[newIdx];
           var hasConflict = _allBookings.some(function (other) {
-            return other.resource_id === b.resource_id &&
+            return other.resource_id === targetRid &&
                    other.project_id === b.project_id &&
                    other.date === newDate &&
-                   !movingIds[other.id];
+                   (!excludeMap || !excludeMap[other.id]);
           });
           if (hasConflict) conflictDates.push(newDate);
         }
@@ -1433,25 +2267,114 @@
         return;
       }
 
-      // One transactional shift — keeps ids and split_after
+      if (copyMode) {
+        // ── Alt+Drag Duplicate: create clones on (targetRid, shifted dates) ──
+        var copyStart = addDaysYmd(groupSegment[0].date, appliedDelta);
+        var copyEnd = addDaysYmd(groupSegment[groupSegment.length - 1].date, appliedDelta);
+        var template = Object.assign({}, booking, { resource_id: targetRid });
+        var tempClones = createOptimisticBookingsForRange(template, copyStart, copyEnd);
+        var tempCloneIds = tempClones.map(function (c) { return c.id; });
+        if (tempCloneIds.length) {
+          renderScheduleRowsOptimistic(targetRid, { highlightIds: tempCloneIds });
+        }
+        (window.apiBookingWithConflictConfirm || api)('/api/bookings', {
+          method: 'POST',
+          body: {
+            resource_id: targetRid,
+            project_id: booking.project_id,
+            project_scope_id: booking.project_scope_id || null,
+            date: copyStart,
+            end_date: copyEnd,
+            hours: booking.hours,
+            notes: booking.notes || '',
+            is_tentative: booking.is_tentative ? 1 : 0
+          }
+        })
+          .then(function (res) {
+            var targetName = getResourceName(targetRid);
+            var label = isReassign && targetName
+              ? t('schedule.copied_to_resource', { name: targetName })
+              : t('schedule.booking_copied');
+            reconcileOptimisticExtend(targetRid, tempClones, res, label);
+          })
+          .catch(function (err) {
+            if (tempCloneIds.length) {
+              removeBookingsByIds(tempCloneIds);
+              renderScheduleRowsOptimistic(targetRid);
+            }
+            toast(t('schedule.copy_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+          });
+        return;
+      }
+
+      // ── Move / Reassign ──
       var moveIds = groupSegment.map(function (b) { return b.id; });
-      var rid = booking.resource_id;
+      var affectedRids = isReassign ? [origRid, targetRid] : [origRid];
+      var origSnapshots = Object.create(null);
+      groupSegment.forEach(function (b) {
+        origSnapshots[b.id] = { date: b.date, resource_id: b.resource_id };
+      });
+
+      function applyLocalMove(delta, toRid) {
+        _allBookings.forEach(function (b) {
+          if (movingIds[b.id]) {
+            if (delta !== 0) b.date = addDaysYmd(b.date, delta);
+            b.resource_id = toRid;
+          }
+        });
+      }
+
+      function rollbackLocalMove() {
+        _allBookings.forEach(function (b) {
+          if (origSnapshots[b.id]) {
+            b.date = origSnapshots[b.id].date;
+            b.resource_id = origSnapshots[b.id].resource_id;
+          }
+        });
+      }
+
+      applyLocalMove(appliedDelta, targetRid);
+      renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
+
+      var shiftBody = { ids: moveIds, day_delta: appliedDelta };
+      if (isReassign) shiftBody.target_resource_id = targetRid;
+
       (window.apiBookingWithConflictConfirm || api)('/api/bookings/shift', {
         method: 'POST',
-        body: { ids: moveIds, day_delta: currentDelta }
+        body: shiftBody
       })
         .then(function () {
-          toast(t('schedule.move') + ' ' + Math.abs(currentDelta) + 'd', 'success');
-          reloadAfterMutation(rid);
+          invalidateScheduleApiCaches();
+          var targetName = getResourceName(targetRid);
+          var label = isReassign && targetName
+            ? t('schedule.reassigned_to', { name: targetName })
+            : t('schedule.moved_days', { days: Math.abs(appliedDelta) });
+          pushScheduleUndo(label, async function () {
+            applyLocalMove(-appliedDelta, origRid);
+            renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
+            var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true };
+            if (isReassign) undoBody.target_resource_id = origRid;
+            try {
+              await api('/api/bookings/shift', { method: 'POST', body: undoBody });
+              invalidateScheduleApiCaches();
+            } catch (err) {
+              applyLocalMove(appliedDelta, targetRid);
+              renderScheduleRowsOptimistic(affectedRids);
+              throw err;
+            }
+          });
         })
         .catch(function (err) {
-          toast(t('schedule.move_failed') + (err.message ? ': ' + err.message : ''), 'error');
+          rollbackLocalMove();
+          renderScheduleRowsOptimistic(affectedRids);
+          toast(t('schedule.move_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
         });
     }
 
     // 6. Cleanup
     function cleanup() {
       isMoving = false;
+      dragHud.hide();
       if (_rafMove) { cancelAnimationFrame(_rafMove); _rafMove = null; }
       clearPreview();
       scheduleGrid.querySelectorAll('.moving').forEach(function (el) {
@@ -1460,6 +2383,8 @@
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup',   handleMouseUp);
       document.removeEventListener('keydown',   handleKeyDown);
+      document.removeEventListener('keydown',   handleAltKeyChange);
+      document.removeEventListener('keyup',     handleAltKeyChange);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
     }
 
@@ -1470,6 +2395,8 @@
     document.addEventListener('mousemove', handleMouseMove);
     document.addEventListener('mouseup',   handleMouseUp);
     document.addEventListener('keydown',   handleKeyDown);
+    document.addEventListener('keydown',   handleAltKeyChange);
+    document.addEventListener('keyup',     handleAltKeyChange);
   }
 
   /* --------------------------------------------------
@@ -1479,19 +2406,19 @@
     if (container._dragSelectionInitialized) return;
     container._dragSelectionInitialized = true;
     var isDragging = false;
-    var didDrag = false;   // true if mouse moved >= 1 cell during drag
+    var didDrag = false;
     var startCell = null;
     var endCell = null;
     var selectedCells = [];
+    var lastX = 0;
+    var lastY = 0;
 
     container.addEventListener('mousedown', function (e) {
       var cell = e.target.closest('.booking-cell, .m-day-cell');
       if (!cell) return;
 
-      // Don't start drag if clicking on existing booking or leave
       if (e.target.closest('.booking-block, .leave-block, .m-booking, .m-leave')) return;
 
-      // Check permissions
       var rid = parseInt(cell.dataset.resource, 10);
       if (!rid || !canBookForResource(rid)) return;
 
@@ -1501,18 +2428,16 @@
       startCell = cell;
       endCell = cell;
       selectedCells = [cell];
+      lastX = e.clientX;
+      lastY = e.clientY;
 
-      // Highlight starting cell
       cell.classList.add('drag-selecting', 'drag-start');
 
-      // Add global listeners
       document.addEventListener('mousemove', handleMouseMove);
       document.addEventListener('mouseup', handleMouseUp);
     });
 
-    // ---- helper: get ordered date→cell map for a resource in the current view ----
     function getCellsForResource(rid) {
-      // Determine which cell type we're in (week vs month view)
       var cellSelector = startCell.classList.contains('m-day-cell')
         ? '.m-day-cell[data-resource="' + rid + '"]'
         : '.booking-cell[data-resource="' + rid + '"]';
@@ -1527,66 +2452,78 @@
     var _rafDrag = null;
     function handleMouseMove(e) {
       if (!isDragging) return;
+      lastX = e.clientX;
+      lastY = e.clientY;
       if (_rafDrag) return;
       _rafDrag = requestAnimationFrame(function () {
         _rafDrag = null;
 
-        edgeAutoScroll(e.clientX, e.clientY);
+        edgeAutoScroll(lastX, lastY);
 
-        var cell = document.elementFromPoint(e.clientX, e.clientY);
-        if (!cell) return;
-        cell = cell.closest('.booking-cell, .m-day-cell');
-        if (!cell || cell === endCell) return;
+        var cell = document.elementFromPoint(lastX, lastY);
+        if (cell) cell = cell.closest('.booking-cell, .m-day-cell');
 
-        // Must be same resource
-        var startRid = parseInt(startCell.dataset.resource, 10);
-        var endRid   = parseInt(cell.dataset.resource, 10);
-        if (startRid !== endRid) return;
+        if (cell && cell !== endCell) {
+          var startRid = parseInt(startCell.dataset.resource, 10);
+          var endRid   = parseInt(cell.dataset.resource, 10);
+          if (startRid === endRid) {
+            didDrag = true;
 
-        didDrag = true;
+            selectedCells.forEach(function (c) {
+              c.classList.remove('drag-selecting', 'drag-start', 'drag-end');
+            });
 
-        // Clear previous selection highlights
-        selectedCells.forEach(function (c) {
-          c.classList.remove('drag-selecting', 'drag-start', 'drag-end');
-        });
+            var startDate = startCell.dataset.date;
+            var endDate   = cell.dataset.date;
 
-        var startDate = startCell.dataset.date;
-        var endDate   = cell.dataset.date;
+            var dateMap = getCellsForResource(startRid);
+            var dates = Object.keys(dateMap).sort();
+            var startIndex = dates.indexOf(startDate);
+            var endIndex   = dates.indexOf(endDate);
 
-        // Build date→cell map using the correct selector for this view
-        var dateMap = getCellsForResource(startRid);
-        var dates = Object.keys(dateMap).sort();
-        var startIndex = dates.indexOf(startDate);
-        var endIndex   = dates.indexOf(endDate);
-
-        if (startIndex === -1 || endIndex === -1) {
-          // Fallback: just highlight start and current cell
-          startCell.classList.add('drag-selecting', 'drag-start');
-          cell.classList.add('drag-selecting', 'drag-end');
-          selectedCells = [startCell, cell];
-          endCell = cell;
-          return;
-        }
-
-        if (startIndex > endIndex) {
-          var tmp = startIndex; startIndex = endIndex; endIndex = tmp;
-        }
-
-        selectedCells = [];
-        for (var i = startIndex; i <= endIndex; i++) {
-          var c = dateMap[dates[i]];
-          if (c) {
-            c.classList.add('drag-selecting');
-            selectedCells.push(c);
-            if (i === startIndex) c.classList.add('drag-start');
-            if (i === endIndex)   c.classList.add('drag-end');
+            if (startIndex === -1 || endIndex === -1) {
+              startCell.classList.add('drag-selecting', 'drag-start');
+              cell.classList.add('drag-selecting', 'drag-end');
+              selectedCells = [startCell, cell];
+              endCell = cell;
+            } else {
+              if (startIndex > endIndex) {
+                var tmp = startIndex; startIndex = endIndex; endIndex = tmp;
+              }
+              selectedCells = [];
+              for (var i = startIndex; i <= endIndex; i++) {
+                var c = dateMap[dates[i]];
+                if (c) {
+                  c.classList.add('drag-selecting');
+                  selectedCells.push(c);
+                  if (i === startIndex) c.classList.add('drag-start');
+                  if (i === endIndex)   c.classList.add('drag-end');
+                }
+              }
+              endCell = cell;
+            }
           }
         }
-        endCell = cell;
+
+        if (didDrag && selectedCells.length >= 2) {
+          var sDate = selectedCells[0].dataset.date;
+          var eDate = selectedCells[selectedCells.length - 1].dataset.date;
+          if (sDate > eDate) { var tSwap = sDate; sDate = eDate; eDate = tSwap; }
+          var rName = getResourceName(parseInt(startCell.dataset.resource, 10));
+          dragHud.show({
+            tone: 'create',
+            badge: t('schedule.hud_create'),
+            title: formatDateRangeShort(sDate, eDate) + ' · ' + selectedCells.length + t('schedule.days'),
+            sub: rName,
+            x: lastX,
+            y: lastY
+          });
+        } else if (didDrag) {
+          dragHud.move(lastX, lastY);
+        }
       });
     }
 
-    // Expose a way to clear highlights from outside (e.g. when modal is closed)
     function clearDragHighlight() {
       selectedCells.forEach(function (c) {
         c.classList.remove('drag-selecting', 'drag-start', 'drag-end');
@@ -1595,15 +2532,14 @@
     }
     window._clearDragHighlight = clearDragHighlight;
 
-    function handleMouseUp(e) {
+    function handleMouseUp() {
       if (!isDragging) return;
+      dragHud.hide();
       if (_rafDrag) { cancelAnimationFrame(_rafDrag); _rafDrag = null; }
 
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
 
-      // If mouse never moved to another cell, treat as a plain click — let the
-      // existing per-cell click handler open the single-day booking modal.
       if (!didDrag || selectedCells.length < 2) {
         clearDragHighlight();
         isDragging = false;
@@ -1618,13 +2554,11 @@
         var tmp = startDate; startDate = endDate; endDate = tmp;
       }
 
-      // Keep highlight visible until modal is closed (cleared by closeModal)
       isDragging = false;
       didDrag = false;
       startCell = null;
       endCell = null;
 
-      // Suppress the upcoming click event that fires after mouseup on the same cell
       var suppressNext = true;
       document.addEventListener('click', function suppressClick(ev) {
         if (suppressNext) {
@@ -1634,7 +2568,6 @@
         }
       }, true);
 
-      // Show booking modal for the date range
       showBookingModal(null, rid, startDate, endDate);
     }
   }
@@ -1649,7 +2582,7 @@
 
 
   /* schedule/04-month.js — part of schedule module (bundled into schedule.js) */
-  function buildMonthView(days, teams, bMap, lMap, hMap, resources) {
+  function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
     var totalDays = days.length;
 
     /* --- Column widths (must use inline style on <col> AND explicit
@@ -1699,7 +2632,7 @@
         prevMonth = m;
       }
       var dayNum = '<span class="m-day-num">' + d.getDate() + '</span>';
-      headerRowHTML += '<th class="' + cls.join(' ') + '" style="position:relative">' +
+      headerRowHTML += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '" style="position:relative">' +
         weekLabel +
         '<span class="m-day-name">' + DAY_SHORT[d.getDay()] + '</span>' +
         monthLabel + dayNum + holidayDot + '</th>';
@@ -1710,14 +2643,27 @@
     var bodyHTML = '';
     Object.keys(teams).forEach(function (teamName) {
       var members = teams[teamName];
+      var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
+      var avgPct = 0;
+      if (utilById && members.length) {
+        var sumPct = 0;
+        members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
+        avgPct = Math.round(sumPct / members.length);
+      }
       /* Team divider */
-      bodyHTML += '<tr class="m-team-row"><td class="m-res-cell m-team-label">' +
-        '<span class="team-label">' + teamName + '</span></td>';
+      bodyHTML += '<tr class="m-team-row is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td class="m-res-cell m-team-label">' +
+        '<div class="team-header-inner">' +
+          '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+          '<span class="team-label">' + esc(teamName) + '</span>' +
+          '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
+        '</div></td>';
       for (var di = 0; di < totalDays; di++) bodyHTML += '<td></td>';
       bodyHTML += '</tr>';
-      members.forEach(function (r) {
-        bodyHTML += buildMonthResourceRow(r, days, bMap, lMap);
-      });
+      if (!collapsed) {
+        members.forEach(function (r) {
+          bodyHTML += buildMonthResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
+        });
+      }
     });
 
     /* --- Two-table layout: sticky header + scrollable body --- */
@@ -1760,7 +2706,7 @@
     return Math.ceil((((date - yearStart) / 86400000) + 1) / 7);
   }
 
-  function buildMonthResourceRow(r, days, bMap, lMap) {
+  function buildMonthResourceRow(r, days, bMap, lMap, util) {
     var initial = r.name.charAt(0);
     var avatarHtml = r.avatar
       ? '<img class="m-res-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
@@ -1769,12 +2715,16 @@
     var html = '<tr>';
     html += '<td class="m-res-cell"><div class="m-res-inner">' +
       avatarHtml +
-      '<div><div class="m-res-name">' + esc(r.name) + '</div>' +
-      '<div class="m-res-role">' + esc(r.role || '') + '</div></div>' +
+      '<div class="m-res-info"><div class="m-res-name">' + esc(r.name) + '</div>' +
+      '<div class="m-res-role">' + esc(r.role || '') + '</div>' +
+      buildResourceUtilHTML(util) +
+      '</div>' +
     '</div></td>';
 
     // Detect spans for continuous bar rendering
     var spanInfo = detectSpans(r.id, days, bMap);
+    var canBookRow = typeof canBookForResource === 'function' ? canBookForResource(r.id) : true;
+    var maxH = r.hours_per_day || 8;
 
     days.forEach(function (d) {
       var dateStr = fmt(d);
@@ -1788,10 +2738,15 @@
       var dayLeave = lMap[key];
       var weekend = isWeekend(d);
 
+      var totalH = 0;
+      dayBookings.forEach(function (b) { totalH += b.hours; });
+
       var cellCls = 'm-day-cell';
       if (weekend) cellCls += ' m-weekend';
+      if (isToday(d)) cellCls += ' today-col';
+      var hintAttr = (canBookRow && !dayLeave && totalH === 0) ? ' data-cell-hint="+"' : '';
 
-      html += '<td class="' + cellCls + '" data-resource="' + r.id + '" data-date="' + dateStr + '">';
+      html += '<td class="' + cellCls + '" data-resource="' + r.id + '" data-date="' + dateStr + '"' + hintAttr + '>';
 
       /* Leave block */
       if (dayLeave) {
@@ -1806,11 +2761,10 @@
       }
 
       /* Booking blocks */
-      var totalH = 0;
       dayBookings.forEach(function (b) {
-        totalH += b.hours;
         var projColor = b.project_color || '#6366F1';
         var bgColor = projColor + '30';
+        var syncCls = (b._optimistic || b.id < 0) ? ' booking-syncing' : '';
 
         var si = spanInfo[b.id];
         var spanCls = si && si.cls ? ' ' + si.cls : '';
@@ -1818,18 +2772,11 @@
         var hasBorderLeft = !si || si.cls === 'span-s' || !si.cls;
         var borderStyle = hasBorderLeft ? 'border-left:2px solid ' + projColor + ';' : '';
 
-        var tooltipText = [
-          t('schedule.project') + ': ' + b.project_name + (b.client_name ? ' (' + b.client_name + ')' : ''),
-          b.scope_name ? t('schedule.work_scope') + ': ' + b.scope_name : null,
-          t('schedule.hours_label') + ': ' + b.hours + 'h',
-          b.created_by_name ? t('schedule.booker') + ': ' + b.created_by_name : null,
-          b.notes ? t('common.notes') + ': ' + b.notes : null
-        ].filter(Boolean).join('\n');
-        html += '<div class="m-booking' + spanCls + '" data-booking-id="' + b.id + '"' +
+        html += '<div class="m-booking' + spanCls + syncCls + '" data-booking-id="' + b.id + '"' +
+          ' data-project-id="' + b.project_id + '"' +
           ' data-resource-id="' + b.resource_id + '"' +
           ' data-date="' + b.date + '"' +
-          ' style="background:' + bgColor + ';' + borderStyle + '"' +
-          ' title="' + escAttr(tooltipText) + '">';
+          ' style="background:' + bgColor + ';' + borderStyle + '">';
 
         if (hasBorderLeft) {
           html += '<div class="resize-handle-left"></div>';
@@ -1837,16 +2784,12 @@
         if (showText) {
           var displayName = b.client_name || b.project_name;
           var displayProj = displayName + (b.scope_name ? ' - ' + b.scope_name : '');
-          /* Full-name tooltip: project (+ scope + client) — truncated label only shows 18 chars */
-          var fullProjName = b.project_name + (b.scope_name ? ' - ' + b.scope_name : '') + (b.client_name ? ' (' + b.client_name + ')' : '');
           html += '<span class="m-booking-hours">' + b.hours + 'h</span> ' +
-            '<span class="booking-project" title="' + escAttr(fullProjName) + '">' + esc(truncate(displayProj, 18)) + '</span>';
+            '<span class="booking-project">' + esc(truncate(displayProj, 18)) + '</span>';
         }
-        // Show resize handle for end of span or solo booking (cls is null)
         if (!si || si.cls === 'span-e' || !si.cls) {
           html += '<div class="resize-handle"></div>';
         }
-        // Show split handle for span-start and span-middle (split point between days)
         if (si && (si.cls === 'span-s' || si.cls === 'span-m')) {
           html += '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>';
         }
@@ -1855,7 +2798,6 @@
 
       /* Utilization bar */
       if (totalH > 0 && !weekend) {
-        var maxH = r.hours_per_day || 8;
         var pct = Math.min(Math.round((totalH / maxH) * 100), 100);
         var barCls = pct >= 100 ? 'red' : (pct >= 75 ? 'yellow' : 'green');
         html += '<div class="m-util-bar"><div class="m-util-fill ' + barCls + '" style="width:' + pct + '%"></div></div>';
@@ -2140,7 +3082,15 @@
       var tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
       if (isModalOpen()) return;
-      // Ignore modified keys (except we don't use them)
+      // Cmd/Ctrl + Z: Undo last schedule action
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
+        if (typeof undoLastScheduleAction === 'function' && undoLastScheduleAction()) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      // Ignore modified keys for navigation shortcuts
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === 'ArrowLeft') {
@@ -2162,6 +3112,14 @@
         e.preventDefault();
         var monthBtn = document.querySelector('#view-toggle .view-btn[data-view="month"]');
         if (monthBtn) monthBtn.click();
+      } else if (e.key === 'n' || e.key === 'N') {
+        var perms = window.state.permissions || {};
+        if (!perms.book_others) return;
+        e.preventDefault();
+        showBookingModal();
+      } else if (e.key === '?') {
+        e.preventDefault();
+        if (typeof toggleShortcutsPopover === 'function') toggleShortcutsPopover();
       }
     });
   });
@@ -3899,18 +4857,41 @@
     }
 
     var clickedId = clicked.id;
+    var splitRid = booking.resource_id;
+    var bkRef = _allBookings.find(function (b) { return b.id === clickedId; });
+    var prevSplitVal = bkRef ? (bkRef.split_after ? 1 : 0) : 0;
+
+    // Optimistic split immediately
+    if (bkRef) bkRef.split_after = 1;
+    renderScheduleRowsOptimistic(splitRid, { highlightIds: [clickedId] });
+
     api('/api/bookings/' + clickedId, {
       method: 'PUT',
       body: { split_after: 1 }
     }).then(function () {
-      var bk = _allBookings.find(function (b) { return b.id === clickedId; });
-      if (bk) bk.split_after = 1;
+      invalidateScheduleApiCaches();
       if (typeof markIgnoreBookingEdit === 'function') markIgnoreBookingEdit(800);
-      reloadAfterMutation(booking.resource_id);
-      toast(t('schedule.split_ready'), 'success');
+      pushScheduleUndo(t('schedule.split_ready'), async function () {
+        var cur = _allBookings.find(function (b) { return b.id === clickedId; });
+        if (cur) cur.split_after = prevSplitVal;
+        renderScheduleRowsOptimistic(splitRid, { highlightIds: [clickedId] });
+        try {
+          await api('/api/bookings/' + clickedId, {
+            method: 'PUT',
+            body: { split_after: prevSplitVal }
+          });
+          invalidateScheduleApiCaches();
+        } catch (err) {
+          if (cur) cur.split_after = 1;
+          renderScheduleRowsOptimistic(splitRid);
+          throw err;
+        }
+      });
     }).catch(function (err) {
       console.error('Split failed:', err);
-      toast(t('schedule.split_failed') + (err.message ? ': ' + err.message : ''), 'error');
+      if (bkRef) bkRef.split_after = prevSplitVal;
+      renderScheduleRowsOptimistic(splitRid);
+      toast(t('schedule.split_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
     });
   };
 
@@ -3947,33 +4928,70 @@
 
     if (deleteAll) {
       if (!confirm(t('schedule.confirm_delete_batch'))) return;
+      var batchIds = _editSpanContext.ids.slice();
+      var batchSnaps = _allBookings
+        .filter(function (b) { return batchIds.indexOf(b.id) >= 0; })
+        .map(function (b) { return Object.assign({}, b); });
+      var delRid = batchSnaps.length ? batchSnaps[0].resource_id : null;
+
+      // Optimistic remove + close modal immediately
+      _editSpanContext = null;
+      document.getElementById('modal').classList.remove('bk-modal');
+      closeModal();
+      if (batchIds.length) {
+        removeBookingsByIds(batchIds);
+        if (delRid) renderScheduleRowsOptimistic(delRid);
+      }
+
       try {
-        var delRid = null;
-        var firstBk = _allBookings.find(function (b) { return b.id === _editSpanContext.ids[0]; });
-        if (firstBk) delRid = firstBk.resource_id;
-        await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: _editSpanContext.ids } });
-        _editSpanContext = null;
-        document.getElementById('modal').classList.remove('bk-modal');
-        closeModal();
-        toast(t('schedule.batch_deleted'), 'success');
-        reloadAfterMutation(delRid);
+        await api('/api/bookings/batch-delete', { method: 'POST', body: { ids: batchIds } });
+        invalidateScheduleApiCaches();
+        if (batchSnaps.length) {
+          pushScheduleUndo(t('schedule.batch_deleted'), function () {
+            return restoreDeletedBookings(batchSnaps);
+          });
+        } else {
+          toast(t('schedule.batch_deleted'), 'success');
+        }
       } catch (err) {
+        if (batchSnaps.length) {
+          _allBookings = _allBookings.concat(batchSnaps);
+          if (delRid) renderScheduleRowsOptimistic(delRid);
+        }
         toast(err.message || t('common.delete_failed'), 'error');
       }
       return;
     }
 
     if (!confirm(t('schedule.confirm_delete_booking'))) return;
+    var delOne = _allBookings.find(function (b) { return b.id === id; });
+    var delOneSnap = delOne ? Object.assign({}, delOne) : null;
+    var delOneRid = delOneSnap ? delOneSnap.resource_id : null;
+
+    // Optimistic remove + close modal immediately
+    _editSpanContext = null;
+    document.getElementById('modal').classList.remove('bk-modal');
+    closeModal();
+    if (delOneSnap) {
+      removeBookingsByIds([id]);
+      if (delOneRid) renderScheduleRowsOptimistic(delOneRid);
+    }
+
     try {
-      var delOne = _allBookings.find(function (b) { return b.id === id; });
-      var delOneRid = delOne ? delOne.resource_id : null;
       await api('/api/bookings/' + id, { method: 'DELETE' });
-      _editSpanContext = null;
-      document.getElementById('modal').classList.remove('bk-modal');
-      closeModal();
-      toast(t('schedule.booking_deleted'), 'success');
-      reloadAfterMutation(delOneRid);
+      invalidateScheduleApiCaches();
+      if (delOneSnap) {
+        pushScheduleUndo(t('schedule.booking_deleted'), function () {
+          return restoreDeletedBookings([delOneSnap]);
+        });
+      } else {
+        toast(t('schedule.booking_deleted'), 'success');
+      }
     } catch (err) {
+      if (delOneSnap) {
+        _allBookings.push(delOneSnap);
+        if (delOneRid) renderScheduleRowsOptimistic(delOneRid);
+      }
       toast(err.message || t('common.delete_failed'), 'error');
     }
   };
@@ -4118,15 +5136,122 @@
     return str.length > maxLen ? str.slice(0, maxLen) + '\u2026' : str;
   }
 
-  /** Suppress the synthetic click that fires after a drag/resize mouseup. */
+  /* ---- Live Floating Drag HUD Bubble ---- */
+  var dragHud = (function () {
+    var el = null;
+    var badgeEl = null;
+    var titleEl = null;
+    var subEl = null;
+    var warnEl = null;
+    var visible = false;
+
+    function ensureEl() {
+      if (el && el.isConnected) return el;
+      el = document.createElement('div');
+      el.className = 'schedule-drag-hud';
+      el.setAttribute('aria-hidden', 'true');
+
+      var top = document.createElement('div');
+      top.className = 'drag-hud-top';
+
+      badgeEl = document.createElement('span');
+      badgeEl.className = 'drag-hud-badge';
+      top.appendChild(badgeEl);
+
+      titleEl = document.createElement('span');
+      titleEl.className = 'drag-hud-title';
+      top.appendChild(titleEl);
+
+      subEl = document.createElement('div');
+      subEl.className = 'drag-hud-sub';
+
+      warnEl = document.createElement('div');
+      warnEl.className = 'drag-hud-warn';
+      warnEl.style.display = 'none';
+
+      el.appendChild(top);
+      el.appendChild(subEl);
+      el.appendChild(warnEl);
+      document.body.appendChild(el);
+      return el;
+    }
+
+    function positionAt(clientX, clientY) {
+      if (!el) return;
+      var rect = el.getBoundingClientRect();
+      var w = rect.width || 180;
+      var h = rect.height || 48;
+      var pad = 12;
+      var x = clientX + 14;
+      var y = clientY - h - 16;
+      if (x + w + pad > window.innerWidth) {
+        x = Math.max(pad, clientX - w - 14);
+      }
+      if (y < pad) {
+        y = Math.min(window.innerHeight - h - pad, clientY + 18);
+      }
+      el.style.transform = 'translate3d(' + Math.round(x) + 'px,' + Math.round(y) + 'px,0)';
+    }
+
+    return {
+      show: function (cfg) {
+        cfg = cfg || {};
+        ensureEl();
+        el.setAttribute('data-tone', cfg.tone || 'create');
+        if (cfg.badge) {
+          badgeEl.textContent = String(cfg.badge);
+          badgeEl.style.display = '';
+        } else {
+          badgeEl.textContent = '';
+          badgeEl.style.display = 'none';
+        }
+        titleEl.textContent = cfg.title ? String(cfg.title) : '';
+        if (cfg.sub) {
+          subEl.textContent = String(cfg.sub);
+          subEl.style.display = '';
+        } else {
+          subEl.textContent = '';
+          subEl.style.display = 'none';
+        }
+        if (cfg.warn) {
+          warnEl.textContent = String(cfg.warn);
+          warnEl.className = 'drag-hud-warn' + (cfg.warnIsError ? ' is-error' : '');
+          warnEl.style.display = '';
+        } else {
+          warnEl.textContent = '';
+          warnEl.style.display = 'none';
+        }
+        if (!visible) {
+          el.classList.add('visible');
+          visible = true;
+        }
+        if (typeof cfg.x === 'number' && typeof cfg.y === 'number') {
+          positionAt(cfg.x, cfg.y);
+        }
+      },
+      move: function (clientX, clientY) {
+        if (!visible || !el) return;
+        positionAt(clientX, clientY);
+      },
+      hide: function () {
+        if (!el) return;
+        visible = false;
+        el.classList.remove('visible');
+      }
+    };
+  })();
+
+  /** Suppress the synthetic click that fires inside #schedule-grid right after a drag/resize mouseup. */
   function suppressNextClick() {
     var active = true;
     function handler(ev) {
       if (!active) return;
       active = false;
+      document.removeEventListener('click', handler, true);
+      var grid = document.getElementById('schedule-grid');
+      if (grid && ev.target && !grid.contains(ev.target)) return;
       ev.stopPropagation();
       ev.preventDefault();
-      document.removeEventListener('click', handler, true);
     }
     document.addEventListener('click', handler, true);
     setTimeout(function () {
@@ -4134,7 +5259,7 @@
         active = false;
         document.removeEventListener('click', handler, true);
       }
-    }, 400);
+    }, 150);
   }
 
   /**
@@ -4257,7 +5382,7 @@
       markIgnoreBookingEdit(1200);
 
       var id = parseInt(handle.dataset.bookingId, 10);
-      if (!id) return true;
+      if (!id || id < 0) return true;
 
       var now = Date.now();
       if (id === lastSplitId && now - lastSplitTs < 500) return true;
@@ -4288,6 +5413,7 @@
         var block = t.closest('.booking-block, .m-booking');
         if (!block) return;
         var bookingId = parseInt(block.dataset.bookingId, 10);
+        if (!bookingId || bookingId < 0) return;
         var booking = lookupBookingById(bookingId);
         if (!booking) return;
         if (!canBookForResource(booking.resource_id)) {
@@ -4307,6 +5433,7 @@
       if (isIgnoringBookingEdit()) return;
 
       var mid = parseInt(moveBlock.dataset.bookingId, 10);
+      if (!mid || mid < 0) return;
       var mb = lookupBookingById(mid);
       if (!mb) return;
       if (!canBookForResource(mb.resource_id)) return;
@@ -4369,7 +5496,7 @@
       if (block && !block.classList.contains('leave-block') && !block.classList.contains('m-leave')) {
         e.stopPropagation();
         var bookingId = parseInt(block.dataset.bookingId, 10);
-        if (bookingId) window.editBooking(bookingId);
+        if (bookingId && bookingId > 0) window.editBooking(bookingId);
         return;
       }
 
@@ -4384,5 +5511,965 @@
       showBookingModal(null, rid, date);
     }, true);
   }
+
+
+  /* schedule/08-interactive.js — Rich hovercard, quick context menu, crosshair, filter bar & spotlight */
+
+  /* ---- Filter & Collapse state ---- */
+  var _scheduleFilters = {
+    query: '',
+    team: '',
+    projectId: '',
+    capacity: 'all'
+  };
+  var _collapsedTeams = Object.create(null);
+
+  function computeResourceUtilization(r, days, bMap) {
+    var capPerDay = Number(r.hours_per_day) || 8;
+    var workdays = 0;
+    var booked = 0;
+    var hasOverbookedDay = false;
+    var hasAvailableWeekday = false;
+
+    for (var i = 0; i < days.length; i++) {
+      var d = days[i];
+      var dateStr = fmt(d);
+      var wk = isWeekend(d);
+      var list = bMap[r.id + '_' + dateStr] || [];
+      var dayH = 0;
+      for (var j = 0; j < list.length; j++) {
+        dayH += Number(list[j].hours) || 0;
+      }
+      booked += dayH;
+      if (dayH > capPerDay) hasOverbookedDay = true;
+      if (!wk) {
+        workdays++;
+        if (dayH < capPerDay && !hasLeaveOnDate(r.id, dateStr)) {
+          hasAvailableWeekday = true;
+        }
+      }
+    }
+    var totalCap = workdays * capPerDay;
+    var pct = totalCap > 0 ? Math.round((booked / totalCap) * 100) : 0;
+    return {
+      booked: Math.round(booked * 10) / 10,
+      capacity: totalCap,
+      pct: pct,
+      hasOverbookedDay: hasOverbookedDay,
+      hasAvailableWeekday: hasAvailableWeekday
+    };
+  }
+
+  function getFilteredResources(resources, days, bMap) {
+    var list = resources || [];
+    var q = (_scheduleFilters.query || '').trim();
+    var teamFilter = _scheduleFilters.team || '';
+    var capFilter = _scheduleFilters.capacity || 'all';
+    var utilById = Object.create(null);
+
+    var filtered = list.filter(function (r) {
+      var util = computeResourceUtilization(r, days, bMap);
+      utilById[r.id] = util;
+
+      if (teamFilter) {
+        var tm = r.team || t('manage.ungrouped');
+        if (tm !== teamFilter) return false;
+      }
+      if (q) {
+        if (typeof window.matchNameQuery === 'function') {
+          var matched = window.matchNameQuery(q, [r.name, r.team, r.role]);
+          if (!matched) return false;
+        } else {
+          var hay = ((r.name || '') + ' ' + (r.team || '') + ' ' + (r.role || '')).toLowerCase();
+          if (hay.indexOf(q.toLowerCase()) === -1) return false;
+        }
+      }
+      if (capFilter === 'available' && !util.hasAvailableWeekday) return false;
+      if (capFilter === 'overloaded' && !(util.hasOverbookedDay || util.pct > 100)) return false;
+      return true;
+    });
+
+    return { resources: filtered, utilById: utilById };
+  }
+
+  function populateScheduleFilterOptions(resources, bookings) {
+    var teamSel = document.getElementById('schedule-filter-team');
+    if (teamSel) {
+      var teamSet = Object.create(null);
+      (resources || []).forEach(function (r) {
+        var tm = r.team || t('manage.ungrouped');
+        teamSet[tm] = true;
+      });
+      var teams = Object.keys(teamSet);
+      var curTeam = _scheduleFilters.team || '';
+      var html = '<option value="">' + esc(t('schedule.filter_all_teams')) + '</option>';
+      teams.forEach(function (tm) {
+        html += '<option value="' + escAttr(tm) + '"' + (tm === curTeam ? ' selected' : '') + '>' + esc(tm) + '</option>';
+      });
+      teamSel.innerHTML = html;
+    }
+
+    var projSel = document.getElementById('schedule-filter-project');
+    if (projSel) {
+      var projMap = Object.create(null);
+      (bookings || []).forEach(function (b) {
+        if (!b.project_id || projMap[b.project_id]) return;
+        projMap[b.project_id] = {
+          id: b.project_id,
+          name: b.project_name || ('#' + b.project_id),
+          client: b.client_name || ''
+        };
+      });
+      var projs = Object.keys(projMap).map(function (k) { return projMap[k]; }).sort(function (a, b) {
+        return a.name.localeCompare(b.name);
+      });
+      var curProj = String(_scheduleFilters.projectId || '');
+      var pHtml = '<option value="">' + esc(t('schedule.filter_all_projects')) + '</option>';
+      projs.forEach(function (p) {
+        var label = p.name + (p.client ? ' · ' + p.client : '');
+        pHtml += '<option value="' + p.id + '"' + (String(p.id) === curProj ? ' selected' : '') + '>' + esc(label) + '</option>';
+      });
+      projSel.innerHTML = pHtml;
+    }
+
+    syncScheduleFilterChrome();
+  }
+
+  function syncScheduleFilterChrome() {
+    var hasAny = !!(
+      (_scheduleFilters.query || '').trim() ||
+      _scheduleFilters.team ||
+      _scheduleFilters.projectId ||
+      (_scheduleFilters.capacity && _scheduleFilters.capacity !== 'all')
+    );
+    var clearBtn = document.getElementById('schedule-filter-clear');
+    if (clearBtn) clearBtn.hidden = !hasAny;
+
+    var searchClear = document.getElementById('schedule-search-clear');
+    if (searchClear) searchClear.hidden = !((_scheduleFilters.query || '').trim());
+
+    var projSel = document.getElementById('schedule-filter-project');
+    if (projSel) projSel.classList.toggle('is-active', !!_scheduleFilters.projectId);
+
+    var teamSel = document.getElementById('schedule-filter-team');
+    if (teamSel) teamSel.classList.toggle('is-active', !!_scheduleFilters.team);
+
+    document.querySelectorAll('#schedule-filter-cap .sched-cap-pill').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.cap === _scheduleFilters.capacity);
+    });
+  }
+
+  function applyProjectSpotlight() {
+    var grid = document.getElementById('schedule-grid');
+    if (!grid) return;
+    var pid = _scheduleFilters.projectId ? String(_scheduleFilters.projectId) : '';
+    grid.classList.toggle('schedule-spotlight-active', !!pid);
+    grid.querySelectorAll('.booking-block, .m-booking').forEach(function (el) {
+      if (!pid) {
+        el.classList.remove('spotlight-match');
+      } else {
+        el.classList.toggle('spotlight-match', el.dataset.projectId === pid);
+      }
+    });
+  }
+
+  function resetScheduleFilters() {
+    _scheduleFilters.query = '';
+    _scheduleFilters.team = '';
+    _scheduleFilters.projectId = '';
+    _scheduleFilters.capacity = 'all';
+    var searchEl = document.getElementById('schedule-filter-search');
+    if (searchEl) searchEl.value = '';
+    var teamSel = document.getElementById('schedule-filter-team');
+    if (teamSel) teamSel.value = '';
+    var projSel = document.getElementById('schedule-filter-project');
+    if (projSel) projSel.value = '';
+    syncScheduleFilterChrome();
+    if (typeof window.rerenderScheduleFromCache === 'function') {
+      window.rerenderScheduleFromCache();
+    }
+  }
+
+  /* ---- Rich Hover Card ---- */
+  var bookingHoverCard = (function () {
+    var el = null;
+    var openTimer = null;
+    var hideTimer = null;
+    var currentBookingId = null;
+    var isOpen = false;
+
+    function ensureEl() {
+      if (el && el.isConnected) return el;
+      el = document.createElement('div');
+      el.className = 'schedule-hovercard';
+      el.setAttribute('role', 'tooltip');
+      el.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(el);
+      return el;
+    }
+
+    function clearTimers() {
+      if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+    }
+
+    function renderCard(booking) {
+      var card = ensureEl();
+      card.textContent = '';
+
+      var span = findBookingSpanSegment(booking);
+      if (!span || !span.length) span = [booking];
+      var spanStart = span[0].date;
+      var spanEnd = span[span.length - 1].date;
+      var spanDays = span.length;
+      var projColor = booking.project_color || '#2563EB';
+
+      // Header: color dot + project name + status pill
+      var head = document.createElement('div');
+      head.className = 'shc-head';
+
+      var dot = document.createElement('span');
+      dot.className = 'shc-dot';
+      dot.style.background = projColor;
+      head.appendChild(dot);
+
+      var titleWrap = document.createElement('div');
+      titleWrap.className = 'shc-title-wrap';
+      var titleEl = document.createElement('div');
+      titleEl.className = 'shc-title';
+      titleEl.textContent = booking.project_name || '';
+      titleWrap.appendChild(titleEl);
+
+      if (booking.client_name || booking.scope_name) {
+        var subEl = document.createElement('div');
+        subEl.className = 'shc-sub';
+        subEl.textContent = [booking.client_name, booking.scope_name].filter(Boolean).join(' · ');
+        titleWrap.appendChild(subEl);
+      }
+      head.appendChild(titleWrap);
+
+      var statusPill = document.createElement('span');
+      statusPill.className = 'shc-status' + (booking.is_tentative ? ' is-tentative' : '');
+      statusPill.textContent = booking.is_tentative ? t('schedule.tentative') : t('schedule.confirmed');
+      head.appendChild(statusPill);
+      card.appendChild(head);
+
+      // Metrics row: date span + hours
+      var meta = document.createElement('div');
+      meta.className = 'shc-meta';
+
+      var rangeChip = document.createElement('span');
+      rangeChip.className = 'shc-chip';
+      rangeChip.textContent = formatDateRangeShort(spanStart, spanEnd) + ' · ' + spanDays + t('schedule.days');
+      meta.appendChild(rangeChip);
+
+      var hoursChip = document.createElement('span');
+      hoursChip.className = 'shc-chip shc-chip-strong';
+      var totalH = Math.round((Number(booking.hours) || 0) * spanDays * 10) / 10;
+      hoursChip.textContent = spanDays > 1
+        ? (booking.hours + 'h/' + t('schedule.days') + ' · ' + totalH + 'h')
+        : (booking.hours + 'h');
+      meta.appendChild(hoursChip);
+
+      card.appendChild(meta);
+
+      // Details: booker + notes
+      if (booking.created_by_name) {
+        var row = document.createElement('div');
+        row.className = 'shc-detail';
+        row.textContent = t('schedule.booker') + ': ' + booking.created_by_name;
+        card.appendChild(row);
+      }
+      if (booking.notes) {
+        var notesEl = document.createElement('div');
+        notesEl.className = 'shc-notes';
+        notesEl.textContent = booking.notes;
+        card.appendChild(notesEl);
+      }
+
+      var footer = document.createElement('div');
+      footer.className = 'shc-footer';
+      footer.textContent = t('schedule.hover_hint');
+      card.appendChild(footer);
+    }
+
+    function positionNear(anchorEl) {
+      if (!el || !anchorEl) return;
+      var r = anchorEl.getBoundingClientRect();
+      var cardRect = el.getBoundingClientRect();
+      var w = cardRect.width || 260;
+      var h = cardRect.height || 110;
+      var pad = 10;
+
+      var left = r.left + r.width / 2 - w / 2;
+      left = Math.max(pad, Math.min(window.innerWidth - w - pad, left));
+
+      var top = r.bottom + 8;
+      if (top + h + pad > window.innerHeight) {
+        top = Math.max(pad, r.top - h - 8);
+      }
+      el.style.transform = 'translate3d(' + Math.round(left) + 'px,' + Math.round(top) + 'px,0)';
+    }
+
+    function showForBlock(block) {
+      if (!block || !block.isConnected) return;
+      if (bookingContextMenu.isOpen()) return;
+      var bid = parseInt(block.dataset.bookingId, 10);
+      if (!bid || bid < 0) return;
+      var booking = lookupBookingById(bid);
+      if (!booking) return;
+
+      currentBookingId = bid;
+      renderCard(booking);
+      el.classList.add('visible');
+      el.setAttribute('aria-hidden', 'false');
+      isOpen = true;
+      positionNear(block);
+    }
+
+    return {
+      scheduleOpen: function (block) {
+        clearTimers();
+        var bid = parseInt(block.dataset.bookingId, 10);
+        if (!bid || bid < 0) return;
+        if (isOpen && currentBookingId === bid) return;
+        // 0ms delay when moving across booking blocks, 260ms on initial hover
+        var delay = isOpen ? 0 : 260;
+        openTimer = setTimeout(function () {
+          showForBlock(block);
+        }, delay);
+      },
+      scheduleHide: function () {
+        if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+        if (!isOpen) return;
+        hideTimer = setTimeout(function () {
+          bookingHoverCard.hide();
+        }, 120);
+      },
+      hide: function () {
+        clearTimers();
+        currentBookingId = null;
+        isOpen = false;
+        if (el) {
+          el.classList.remove('visible');
+          el.setAttribute('aria-hidden', 'true');
+        }
+      },
+      isOpen: function () { return isOpen; }
+    };
+  })();
+
+  /* ---- Quick-Action Context Menu (Right-click on booking) ---- */
+  var bookingContextMenu = (function () {
+    var menuEl = null;
+    var activeBookingId = null;
+    var open = false;
+    var lastTriggerEl = null;
+
+    function ensureMenu() {
+      if (menuEl && menuEl.isConnected) return menuEl;
+      menuEl = document.createElement('div');
+      menuEl.className = 'schedule-context-menu';
+      menuEl.setAttribute('role', 'menu');
+      menuEl.tabIndex = -1;
+      menuEl.hidden = true;
+      document.body.appendChild(menuEl);
+
+      menuEl.addEventListener('keydown', function (e) {
+        if (!open) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          close(true);
+          return;
+        }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          var items = Array.prototype.slice.call(menuEl.querySelectorAll('button:not(:disabled)'));
+          if (!items.length) return;
+          var idx = items.indexOf(document.activeElement);
+          var next = e.key === 'ArrowDown'
+            ? (idx + 1) % items.length
+            : (idx - 1 + items.length) % items.length;
+          items[next].focus();
+        }
+      });
+      return menuEl;
+    }
+
+    function close(restoreFocus) {
+      if (!open) return;
+      open = false;
+      activeBookingId = null;
+      if (menuEl) {
+        menuEl.classList.remove('open');
+        menuEl.hidden = true;
+      }
+      if (restoreFocus && lastTriggerEl && lastTriggerEl.focus) {
+        try { lastTriggerEl.focus(); } catch (_) {}
+      }
+      lastTriggerEl = null;
+    }
+
+    async function quickUpdateBookingField(booking, patch, undoLabel) {
+      var rid = booking.resource_id;
+      var bid = booking.id;
+      var prev = {
+        hours: booking.hours,
+        is_tentative: booking.is_tentative
+      };
+      var nextHours = patch.hours !== undefined ? patch.hours : booking.hours;
+      var nextTentative = patch.is_tentative !== undefined ? patch.is_tentative : !!booking.is_tentative;
+
+      // Optimistic apply
+      booking.hours = nextHours;
+      booking.is_tentative = nextTentative ? 1 : 0;
+      renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+
+      var body = {
+        resource_id: booking.resource_id,
+        project_id: booking.project_id,
+        project_scope_id: booking.project_scope_id || null,
+        date: booking.date,
+        hours: nextHours,
+        is_tentative: nextTentative,
+        notes: booking.notes || ''
+      };
+
+      try {
+        await (window.apiBookingWithConflictConfirm || api)('/api/bookings/' + bid, {
+          method: 'PUT',
+          body: body
+        });
+        invalidateScheduleApiCaches();
+        pushScheduleUndo(undoLabel, async function () {
+          var cur = lookupBookingById(bid);
+          if (cur) {
+            cur.hours = prev.hours;
+            cur.is_tentative = prev.is_tentative ? 1 : 0;
+          }
+          renderScheduleRowsOptimistic(rid, { highlightIds: [bid] });
+          try {
+            await api('/api/bookings/' + bid, {
+              method: 'PUT',
+              body: Object.assign({}, body, {
+                hours: prev.hours,
+                is_tentative: !!prev.is_tentative,
+                force: true
+              })
+            });
+            invalidateScheduleApiCaches();
+          } catch (err) {
+            if (cur) {
+              cur.hours = nextHours;
+              cur.is_tentative = nextTentative ? 1 : 0;
+            }
+            renderScheduleRowsOptimistic(rid);
+            throw err;
+          }
+        });
+      } catch (err) {
+        booking.hours = prev.hours;
+        booking.is_tentative = prev.is_tentative;
+        renderScheduleRowsOptimistic(rid);
+        toast(t('schedule.update_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+      }
+    }
+
+    function quickDuplicateNextDay(booking) {
+      var rid = booking.resource_id;
+      var span = findBookingSpanSegment(booking);
+      var lastDate = (span && span.length) ? span[span.length - 1].date : booking.date;
+      var nextDate = addDaysYmd(lastDate, 1);
+
+      var tempBookings = createOptimisticBookingsForRange(booking, nextDate, nextDate);
+      if (!tempBookings.length) {
+        toast(t('schedule.duplicate_booking'), 'info');
+        return;
+      }
+      var tempIds = tempBookings.map(function (c) { return c.id; });
+      renderScheduleRowsOptimistic(rid, { highlightIds: tempIds });
+
+      (window.apiBookingWithConflictConfirm || api)('/api/bookings', {
+        method: 'POST',
+        body: {
+          resource_id: rid,
+          project_id: booking.project_id,
+          project_scope_id: booking.project_scope_id || null,
+          date: nextDate,
+          end_date: nextDate,
+          hours: booking.hours,
+          notes: booking.notes || '',
+          is_tentative: booking.is_tentative ? 1 : 0
+        }
+      })
+        .then(function (res) {
+          reconcileOptimisticExtend(rid, tempBookings, res, t('schedule.booking_copied'));
+        })
+        .catch(function (err) {
+          removeBookingsByIds(tempIds);
+          renderScheduleRowsOptimistic(rid);
+          toast(t('schedule.copy_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+        });
+    }
+
+    function quickDeleteBookings(bookingsToDelete, label) {
+      if (!bookingsToDelete || !bookingsToDelete.length) return;
+      var snapshots = bookingsToDelete.map(function (b) { return Object.assign({}, b); });
+      var ids = snapshots.map(function (b) { return b.id; });
+      var rid = snapshots[0].resource_id;
+
+      removeBookingsByIds(ids);
+      renderScheduleRowsOptimistic(rid);
+
+      var req = ids.length === 1
+        ? api('/api/bookings/' + ids[0], { method: 'DELETE' })
+        : api('/api/bookings/batch-delete', { method: 'POST', body: { ids: ids } });
+
+      req
+        .then(function () {
+          invalidateScheduleApiCaches();
+          pushScheduleUndo(label, function () {
+            return restoreDeletedBookings(snapshots);
+          });
+        })
+        .catch(function (err) {
+          _allBookings = _allBookings.concat(snapshots);
+          renderScheduleRowsOptimistic(rid);
+          toast((err && err.message) || t('common.delete_failed'), 'error');
+        });
+    }
+
+    function openForBooking(booking, clientX, clientY, triggerEl) {
+      bookingHoverCard.hide();
+      var m = ensureMenu();
+      m.textContent = '';
+      activeBookingId = booking.id;
+      lastTriggerEl = triggerEl || null;
+
+      var canEdit = canBookForResource(booking.resource_id);
+      var span = findBookingSpanSegment(booking);
+      if (!span || !span.length) span = [booking];
+      var idxInSpan = -1;
+      for (var i = 0; i < span.length; i++) {
+        if (span[i].id === booking.id) { idxInSpan = i; break; }
+      }
+      var canSplitHere = canEdit && span.length > 1 && idxInSpan >= 0 && idxInSpan < span.length - 1;
+
+      // Header summary
+      var header = document.createElement('div');
+      header.className = 'scm-header';
+      var dot = document.createElement('span');
+      dot.className = 'shc-dot';
+      dot.style.background = booking.project_color || '#2563EB';
+      header.appendChild(dot);
+      var hText = document.createElement('span');
+      hText.className = 'scm-header-title';
+      hText.textContent = (booking.project_name || '') + ' · ' + shortYmd(booking.date);
+      header.appendChild(hText);
+      m.appendChild(header);
+
+      if (canEdit) {
+        // Quick hours pills
+        var hoursRow = document.createElement('div');
+        hoursRow.className = 'scm-hours-row';
+        var hoursLbl = document.createElement('span');
+        hoursLbl.className = 'scm-hours-label';
+        hoursLbl.textContent = t('schedule.ctx_hours');
+        hoursRow.appendChild(hoursLbl);
+
+        var pillsWrap = document.createElement('div');
+        pillsWrap.className = 'scm-hours-pills';
+        [2, 4, 6, 8].forEach(function (h) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'scm-hour-pill' + (parseFloat(booking.hours) === h ? ' active' : '');
+          btn.setAttribute('role', 'menuitem');
+          btn.textContent = h + 'h';
+          btn.addEventListener('click', function () {
+            close(false);
+            if (parseFloat(booking.hours) === h) return;
+            quickUpdateBookingField(booking, { hours: h }, t('schedule.hours_changed', { hours: h }));
+          });
+          pillsWrap.appendChild(btn);
+        });
+        hoursRow.appendChild(pillsWrap);
+        m.appendChild(hoursRow);
+
+        var div1 = document.createElement('div');
+        div1.className = 'scm-divider';
+        m.appendChild(div1);
+
+        // Toggle tentative
+        var tentBtn = document.createElement('button');
+        tentBtn.type = 'button';
+        tentBtn.className = 'scm-item';
+        tentBtn.setAttribute('role', 'menuitem');
+        tentBtn.textContent = booking.is_tentative ? t('schedule.ctx_confirm') : t('schedule.ctx_tentative');
+        tentBtn.addEventListener('click', function () {
+          close(false);
+          var nextTent = !booking.is_tentative;
+          quickUpdateBookingField(
+            booking,
+            { is_tentative: nextTent },
+            nextTent ? t('schedule.status_tentative') : t('schedule.status_confirmed')
+          );
+        });
+        m.appendChild(tentBtn);
+
+        // Duplicate next day
+        var dupBtn = document.createElement('button');
+        dupBtn.type = 'button';
+        dupBtn.className = 'scm-item';
+        dupBtn.setAttribute('role', 'menuitem');
+        dupBtn.textContent = t('schedule.ctx_dup_next');
+        dupBtn.addEventListener('click', function () {
+          close(false);
+          quickDuplicateNextDay(booking);
+        });
+        m.appendChild(dupBtn);
+
+        // Split if applicable
+        if (canSplitHere) {
+          var splitBtn = document.createElement('button');
+          splitBtn.type = 'button';
+          splitBtn.className = 'scm-item';
+          splitBtn.setAttribute('role', 'menuitem');
+          splitBtn.textContent = t('schedule.ctx_split');
+          splitBtn.addEventListener('click', function () {
+            close(false);
+            window.splitBooking(booking.id);
+          });
+          m.appendChild(splitBtn);
+        }
+
+        // Full edit
+        var editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'scm-item';
+        editBtn.setAttribute('role', 'menuitem');
+        editBtn.textContent = t('schedule.ctx_edit');
+        editBtn.addEventListener('click', function () {
+          close(false);
+          window.editBooking(booking.id);
+        });
+        m.appendChild(editBtn);
+
+        var div2 = document.createElement('div');
+        div2.className = 'scm-divider';
+        m.appendChild(div2);
+
+        // Delete day
+        var delDayBtn = document.createElement('button');
+        delDayBtn.type = 'button';
+        delDayBtn.className = 'scm-item scm-danger';
+        delDayBtn.setAttribute('role', 'menuitem');
+        delDayBtn.textContent = t('schedule.ctx_delete_day');
+        delDayBtn.addEventListener('click', function () {
+          close(false);
+          quickDeleteBookings([booking], t('schedule.booking_deleted'));
+        });
+        m.appendChild(delDayBtn);
+
+        // Delete whole span if multi-day
+        if (span.length > 1) {
+          var delSpanBtn = document.createElement('button');
+          delSpanBtn.type = 'button';
+          delSpanBtn.className = 'scm-item scm-danger';
+          delSpanBtn.setAttribute('role', 'menuitem');
+          delSpanBtn.textContent = t('schedule.ctx_delete_span', { count: span.length });
+          delSpanBtn.addEventListener('click', function () {
+            close(false);
+            quickDeleteBookings(span, t('schedule.batch_deleted'));
+          });
+          m.appendChild(delSpanBtn);
+        }
+      } else {
+        var noPerm = document.createElement('div');
+        noPerm.className = 'scm-readonly';
+        noPerm.textContent = t('schedule.no_edit_permission');
+        m.appendChild(noPerm);
+      }
+
+      m.hidden = false;
+      m.classList.add('open');
+      open = true;
+
+      // Position inside viewport
+      var rect = m.getBoundingClientRect();
+      var pad = 8;
+      var x = Math.min(clientX, window.innerWidth - (rect.width || 210) - pad);
+      var y = Math.min(clientY, window.innerHeight - (rect.height || 240) - pad);
+      x = Math.max(pad, x);
+      y = Math.max(pad, y);
+      m.style.left = Math.round(x) + 'px';
+      m.style.top = Math.round(y) + 'px';
+
+      var firstItem = m.querySelector('button:not(:disabled)');
+      if (firstItem) firstItem.focus();
+    }
+
+    return {
+      open: openForBooking,
+      close: close,
+      isOpen: function () { return open; },
+      contains: function (node) { return !!(menuEl && menuEl.contains(node)); }
+    };
+  })();
+
+  /* ---- Crosshair Highlight (Row + Column) ---- */
+  var _crosshairLastTh = null;
+  var _crosshairLastRowTd = null;
+
+  function clearCrosshairHighlight() {
+    if (_crosshairLastTh) {
+      _crosshairLastTh.classList.remove('col-hover');
+      _crosshairLastTh = null;
+    }
+    if (_crosshairLastRowTd) {
+      _crosshairLastRowTd.classList.remove('row-hover');
+      _crosshairLastRowTd = null;
+    }
+  }
+
+  function updateCrosshairForCell(grid, cell) {
+    if (!cell) {
+      clearCrosshairHighlight();
+      return;
+    }
+    var dateStr = cell.dataset.date;
+    var tr = cell.closest('tr');
+    var rowFirstTd = tr ? tr.querySelector('td:first-child') : null;
+    var colTh = dateStr ? grid.querySelector('th[data-date="' + dateStr + '"]') : null;
+
+    if (_crosshairLastTh !== colTh) {
+      if (_crosshairLastTh) _crosshairLastTh.classList.remove('col-hover');
+      if (colTh) colTh.classList.add('col-hover');
+      _crosshairLastTh = colTh;
+    }
+    if (_crosshairLastRowTd !== rowFirstTd) {
+      if (_crosshairLastRowTd) _crosshairLastRowTd.classList.remove('row-hover');
+      if (rowFirstTd) rowFirstTd.classList.add('row-hover');
+      _crosshairLastRowTd = rowFirstTd;
+    }
+  }
+
+  /* ---- Shortcuts Cheat-Sheet Popover ---- */
+  function renderShortcutsPopover() {
+    var pop = document.getElementById('schedule-shortcuts-popover');
+    if (!pop) return;
+    var modKey = isMacPlatform() ? '⌘' : 'Ctrl';
+    var rows = [
+      { keys: '← / →', label: t('schedule.sc_prev_next') },
+      { keys: 'T', label: t('schedule.sc_today') },
+      { keys: 'W / M', label: t('schedule.sc_views') },
+      { keys: 'N', label: t('schedule.sc_new') },
+      { keys: modKey + ' + Z', label: t('schedule.sc_undo') },
+      { keys: 'Alt + Drag', label: t('schedule.sc_copy') },
+      { keys: 'Right Click', label: t('schedule.sc_context') }
+    ];
+    pop.textContent = '';
+    var title = document.createElement('div');
+    title.className = 'ssp-title';
+    title.textContent = t('schedule.shortcuts_title');
+    pop.appendChild(title);
+
+    rows.forEach(function (r) {
+      var row = document.createElement('div');
+      row.className = 'ssp-row';
+      var k = document.createElement('kbd');
+      k.textContent = r.keys;
+      var lbl = document.createElement('span');
+      lbl.textContent = r.label;
+      row.appendChild(lbl);
+      row.appendChild(k);
+      pop.appendChild(row);
+    });
+  }
+
+  function toggleShortcutsPopover(forceState) {
+    var pop = document.getElementById('schedule-shortcuts-popover');
+    var btn = document.getElementById('btn-schedule-shortcuts');
+    if (!pop || !btn) return;
+    var nextOpen = typeof forceState === 'boolean' ? forceState : pop.hidden;
+    if (nextOpen) {
+      renderShortcutsPopover();
+      pop.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+    } else {
+      pop.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  /* ---- One-time wiring for schedule interactive enhancements ---- */
+  document.addEventListener('DOMContentLoaded', function () {
+    var grid = document.getElementById('schedule-grid');
+
+    // Filter bar events
+    var searchInput = document.getElementById('schedule-filter-search');
+    var searchClear = document.getElementById('schedule-search-clear');
+    var teamSelect = document.getElementById('schedule-filter-team');
+    var projSelect = document.getElementById('schedule-filter-project');
+    var capGroup = document.getElementById('schedule-filter-cap');
+    var clearAllBtn = document.getElementById('schedule-filter-clear');
+    var shortcutsBtn = document.getElementById('btn-schedule-shortcuts');
+
+    if (searchInput) {
+      var composing = false;
+      var searchTimer = null;
+      function applySearch() {
+        _scheduleFilters.query = searchInput.value || '';
+        syncScheduleFilterChrome();
+        if (typeof window.rerenderScheduleFromCache === 'function') {
+          window.rerenderScheduleFromCache();
+        }
+      }
+      searchInput.addEventListener('compositionstart', function () { composing = true; });
+      searchInput.addEventListener('compositionend', function () {
+        composing = false;
+        applySearch();
+      });
+      searchInput.addEventListener('input', function () {
+        if (composing) return;
+        if (searchTimer) clearTimeout(searchTimer);
+        searchTimer = setTimeout(applySearch, 120);
+      });
+    }
+
+    if (searchClear) {
+      searchClear.addEventListener('click', function () {
+        if (searchInput) {
+          searchInput.value = '';
+          searchInput.focus();
+        }
+        _scheduleFilters.query = '';
+        syncScheduleFilterChrome();
+        if (typeof window.rerenderScheduleFromCache === 'function') {
+          window.rerenderScheduleFromCache();
+        }
+      });
+    }
+
+    if (teamSelect) {
+      teamSelect.addEventListener('change', function () {
+        _scheduleFilters.team = teamSelect.value || '';
+        syncScheduleFilterChrome();
+        if (typeof window.rerenderScheduleFromCache === 'function') {
+          window.rerenderScheduleFromCache();
+        }
+      });
+    }
+
+    if (projSelect) {
+      projSelect.addEventListener('change', function () {
+        _scheduleFilters.projectId = projSelect.value || '';
+        syncScheduleFilterChrome();
+        applyProjectSpotlight();
+      });
+    }
+
+    if (capGroup) {
+      capGroup.addEventListener('click', function (e) {
+        var btn = e.target.closest('.sched-cap-pill');
+        if (!btn) return;
+        _scheduleFilters.capacity = btn.dataset.cap || 'all';
+        syncScheduleFilterChrome();
+        if (typeof window.rerenderScheduleFromCache === 'function') {
+          window.rerenderScheduleFromCache();
+        }
+      });
+    }
+
+    if (clearAllBtn) {
+      clearAllBtn.addEventListener('click', resetScheduleFilters);
+    }
+
+    if (shortcutsBtn) {
+      shortcutsBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        toggleShortcutsPopover();
+      });
+    }
+
+    // Close popovers on outside click / Escape / scroll
+    document.addEventListener('pointerdown', function (e) {
+      if (bookingContextMenu.isOpen() && !bookingContextMenu.contains(e.target)) {
+        bookingContextMenu.close(false);
+      }
+      var pop = document.getElementById('schedule-shortcuts-popover');
+      var wrap = e.target && e.target.closest && e.target.closest('.sched-shortcuts-wrap');
+      if (pop && !pop.hidden && !wrap) {
+        toggleShortcutsPopover(false);
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        bookingHoverCard.hide();
+        if (bookingContextMenu.isOpen()) bookingContextMenu.close(true);
+        toggleShortcutsPopover(false);
+      }
+    });
+
+    if (grid) {
+      // Rich hovercard + crosshair highlight
+      grid.addEventListener('mouseover', function (e) {
+        var block = e.target && e.target.closest && e.target.closest('.booking-block:not(.leave-block), .m-booking:not(.m-leave)');
+        if (block && grid.contains(block)) {
+          bookingHoverCard.scheduleOpen(block);
+        } else {
+          bookingHoverCard.scheduleHide();
+        }
+
+        var cell = e.target && e.target.closest && e.target.closest('.booking-cell, .m-day-cell');
+        updateCrosshairForCell(grid, cell && grid.contains(cell) ? cell : null);
+      });
+
+      grid.addEventListener('mouseleave', function () {
+        bookingHoverCard.hide();
+        clearCrosshairHighlight();
+      });
+
+      grid.addEventListener('mousedown', function () {
+        bookingHoverCard.hide();
+      }, true);
+
+      grid.addEventListener('scroll', function () {
+        if (bookingHoverCard.isOpen()) bookingHoverCard.hide();
+        if (bookingContextMenu.isOpen()) bookingContextMenu.close(false);
+      }, true);
+
+      // Right-click quick-action context menu on booking blocks
+      grid.addEventListener('contextmenu', function (e) {
+        var block = e.target && e.target.closest && e.target.closest('.booking-block:not(.leave-block), .m-booking:not(.m-leave)');
+        if (!block || !grid.contains(block)) return;
+        var bid = parseInt(block.dataset.bookingId, 10);
+        if (!bid || bid < 0) return;
+        var booking = lookupBookingById(bid);
+        if (!booking) return;
+        e.preventDefault();
+        e.stopPropagation();
+        bookingContextMenu.open(booking, e.clientX, e.clientY, block);
+      });
+
+      // Click team divider row to collapse/expand team
+      grid.addEventListener('click', function (e) {
+        var teamRow = e.target && e.target.closest && e.target.closest('tr.team-divider[data-team], tr.m-team-row[data-team]');
+        if (!teamRow || !grid.contains(teamRow)) return;
+        var tm = teamRow.dataset.team;
+        if (!tm) return;
+        _collapsedTeams[tm] = !_collapsedTeams[tm];
+        if (typeof window.rerenderScheduleFromCache === 'function') {
+          window.rerenderScheduleFromCache();
+        }
+      });
+
+      // Empty-state reset button inside grid
+      grid.addEventListener('click', function (e) {
+        var resetBtn = e.target && e.target.closest && e.target.closest('.sched-empty-reset');
+        if (resetBtn) resetScheduleFilters();
+      });
+    }
+  });
 
 })();

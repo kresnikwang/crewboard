@@ -271,7 +271,7 @@
       <button class="hamburger-btn" id="hamburger-btn" aria-label="Open menu" data-i18n-aria-label="common.open_menu">
         <svg width="22" height="22" viewBox="0 0 22 22" fill="none"><path d="M3 5h16M3 11h16M3 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
       </button>
-      <div class="mobile-logo-container" id="mobile-logo-container" style="color:#fff; display: flex; align-items: center; gap: 8px;">
+      <div class="mobile-logo-container" id="mobile-logo-container" style="display: flex; align-items: center; gap: 8px;">
         <img src="/img/logo_small.png" alt="Logo" class="mobile-logo-img" style="width:24px;height:24px;border-radius:4px;object-fit:cover;">
         <span class="mobile-logo-name" style="font-size:14px;font-weight:600;" data-i18n="nav.brand">神马排班</span>
       </div>
@@ -348,6 +348,30 @@
             <button class="btn btn-outline" id="schedule-next" aria-label="下一周" data-i18n-aria-label="common.next_week"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
             <span class="date-range" id="schedule-range"></span>
             <button class="btn btn-primary" id="btn-add-booking" data-i18n="schedule.new_booking">+ 新建预订</button>
+          </div>
+        </div>
+        <div class="schedule-toolbar" id="schedule-toolbar">
+          <div class="sched-filter-search">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.6"/><path d="M14 14l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <input type="text" id="schedule-filter-search" autocomplete="off" spellcheck="false" data-i18n-placeholder="schedule.filter_search" data-i18n-aria-label="schedule.filter_search" placeholder="搜索人员 / 团队 / 拼音…" aria-label="搜索人员">
+            <button type="button" class="sched-search-clear" id="schedule-search-clear" hidden aria-label="清除" data-i18n-aria-label="common.clear">×</button>
+          </div>
+          <select id="schedule-filter-team" class="sched-filter-select" aria-label="团队筛选" data-i18n-aria-label="schedule.filter_all_teams">
+            <option value="" data-i18n="schedule.filter_all_teams">全部团队</option>
+          </select>
+          <select id="schedule-filter-project" class="sched-filter-select" aria-label="项目聚光灯" data-i18n-aria-label="schedule.filter_all_projects">
+            <option value="" data-i18n="schedule.filter_all_projects">全部项目（聚光灯）</option>
+          </select>
+          <div class="sched-cap-pills" id="schedule-filter-cap" role="group" aria-label="负荷筛选">
+            <button type="button" class="sched-cap-pill active" data-cap="all" data-i18n="schedule.filter_cap_all">全部</button>
+            <button type="button" class="sched-cap-pill" data-cap="available" data-i18n="schedule.filter_cap_avail">有空余</button>
+            <button type="button" class="sched-cap-pill" data-cap="overloaded" data-i18n="schedule.filter_cap_over">超负荷</button>
+          </div>
+          <button type="button" class="sched-filter-reset" id="schedule-filter-clear" hidden data-i18n="schedule.filter_clear">清除筛选</button>
+          <div class="sched-toolbar-spacer"></div>
+          <div class="sched-shortcuts-wrap">
+            <button type="button" class="sched-shortcuts-btn" id="btn-schedule-shortcuts" aria-haspopup="dialog" aria-expanded="false" aria-controls="schedule-shortcuts-popover" title="键盘快捷键 (?)" data-i18n-title="schedule.shortcuts_title">?</button>
+            <div class="sched-shortcuts-popover" id="schedule-shortcuts-popover" role="dialog" hidden></div>
           </div>
         </div>
         <div class="schedule-grid" id="schedule-grid"></div>

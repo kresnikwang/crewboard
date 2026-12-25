@@ -1,5 +1,5 @@
 /* schedule/04-month.js — part of schedule module (bundled into schedule.js) */
-function buildMonthView(days, teams, bMap, lMap, hMap, resources) {
+function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
   var totalDays = days.length;
 
   /* --- Column widths (must use inline style on <col> AND explicit
@@ -49,7 +49,7 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources) {
       prevMonth = m;
     }
     var dayNum = '<span class="m-day-num">' + d.getDate() + '</span>';
-    headerRowHTML += '<th class="' + cls.join(' ') + '" style="position:relative">' +
+    headerRowHTML += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '" style="position:relative">' +
       weekLabel +
       '<span class="m-day-name">' + DAY_SHORT[d.getDay()] + '</span>' +
       monthLabel + dayNum + holidayDot + '</th>';
@@ -60,14 +60,27 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources) {
   var bodyHTML = '';
   Object.keys(teams).forEach(function (teamName) {
     var members = teams[teamName];
+    var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
+    var avgPct = 0;
+    if (utilById && members.length) {
+      var sumPct = 0;
+      members.forEach(function (m) { sumPct += (utilById[m.id] ? utilById[m.id].pct : 0); });
+      avgPct = Math.round(sumPct / members.length);
+    }
     /* Team divider */
-    bodyHTML += '<tr class="m-team-row"><td class="m-res-cell m-team-label">' +
-      '<span class="team-label">' + teamName + '</span></td>';
+    bodyHTML += '<tr class="m-team-row is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td class="m-res-cell m-team-label">' +
+      '<div class="team-header-inner">' +
+        '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+        '<span class="team-label">' + esc(teamName) + '</span>' +
+        '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + avgPct + '%</span>' +
+      '</div></td>';
     for (var di = 0; di < totalDays; di++) bodyHTML += '<td></td>';
     bodyHTML += '</tr>';
-    members.forEach(function (r) {
-      bodyHTML += buildMonthResourceRow(r, days, bMap, lMap);
-    });
+    if (!collapsed) {
+      members.forEach(function (r) {
+        bodyHTML += buildMonthResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
+      });
+    }
   });
 
   /* --- Two-table layout: sticky header + scrollable body --- */
@@ -110,7 +123,7 @@ function getWeekNumber(d) {
   return Math.ceil((((date - yearStart) / 86400000) + 1) / 7);
 }
 
-function buildMonthResourceRow(r, days, bMap, lMap) {
+function buildMonthResourceRow(r, days, bMap, lMap, util) {
   var initial = r.name.charAt(0);
   var avatarHtml = r.avatar
     ? '<img class="m-res-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
@@ -119,12 +132,16 @@ function buildMonthResourceRow(r, days, bMap, lMap) {
   var html = '<tr>';
   html += '<td class="m-res-cell"><div class="m-res-inner">' +
     avatarHtml +
-    '<div><div class="m-res-name">' + esc(r.name) + '</div>' +
-    '<div class="m-res-role">' + esc(r.role || '') + '</div></div>' +
+    '<div class="m-res-info"><div class="m-res-name">' + esc(r.name) + '</div>' +
+    '<div class="m-res-role">' + esc(r.role || '') + '</div>' +
+    buildResourceUtilHTML(util) +
+    '</div>' +
   '</div></td>';
 
   // Detect spans for continuous bar rendering
   var spanInfo = detectSpans(r.id, days, bMap);
+  var canBookRow = typeof canBookForResource === 'function' ? canBookForResource(r.id) : true;
+  var maxH = r.hours_per_day || 8;
 
   days.forEach(function (d) {
     var dateStr = fmt(d);
@@ -138,10 +155,15 @@ function buildMonthResourceRow(r, days, bMap, lMap) {
     var dayLeave = lMap[key];
     var weekend = isWeekend(d);
 
+    var totalH = 0;
+    dayBookings.forEach(function (b) { totalH += b.hours; });
+
     var cellCls = 'm-day-cell';
     if (weekend) cellCls += ' m-weekend';
+    if (isToday(d)) cellCls += ' today-col';
+    var hintAttr = (canBookRow && !dayLeave && totalH === 0) ? ' data-cell-hint="+"' : '';
 
-    html += '<td class="' + cellCls + '" data-resource="' + r.id + '" data-date="' + dateStr + '">';
+    html += '<td class="' + cellCls + '" data-resource="' + r.id + '" data-date="' + dateStr + '"' + hintAttr + '>';
 
     /* Leave block */
     if (dayLeave) {
@@ -156,11 +178,10 @@ function buildMonthResourceRow(r, days, bMap, lMap) {
     }
 
     /* Booking blocks */
-    var totalH = 0;
     dayBookings.forEach(function (b) {
-      totalH += b.hours;
       var projColor = b.project_color || '#6366F1';
       var bgColor = projColor + '30';
+      var syncCls = (b._optimistic || b.id < 0) ? ' booking-syncing' : '';
 
       var si = spanInfo[b.id];
       var spanCls = si && si.cls ? ' ' + si.cls : '';
@@ -168,18 +189,11 @@ function buildMonthResourceRow(r, days, bMap, lMap) {
       var hasBorderLeft = !si || si.cls === 'span-s' || !si.cls;
       var borderStyle = hasBorderLeft ? 'border-left:2px solid ' + projColor + ';' : '';
 
-      var tooltipText = [
-        t('schedule.project') + ': ' + b.project_name + (b.client_name ? ' (' + b.client_name + ')' : ''),
-        b.scope_name ? t('schedule.work_scope') + ': ' + b.scope_name : null,
-        t('schedule.hours_label') + ': ' + b.hours + 'h',
-        b.created_by_name ? t('schedule.booker') + ': ' + b.created_by_name : null,
-        b.notes ? t('common.notes') + ': ' + b.notes : null
-      ].filter(Boolean).join('\n');
-      html += '<div class="m-booking' + spanCls + '" data-booking-id="' + b.id + '"' +
+      html += '<div class="m-booking' + spanCls + syncCls + '" data-booking-id="' + b.id + '"' +
+        ' data-project-id="' + b.project_id + '"' +
         ' data-resource-id="' + b.resource_id + '"' +
         ' data-date="' + b.date + '"' +
-        ' style="background:' + bgColor + ';' + borderStyle + '"' +
-        ' title="' + escAttr(tooltipText) + '">';
+        ' style="background:' + bgColor + ';' + borderStyle + '">';
 
       if (hasBorderLeft) {
         html += '<div class="resize-handle-left"></div>';
@@ -187,16 +201,12 @@ function buildMonthResourceRow(r, days, bMap, lMap) {
       if (showText) {
         var displayName = b.client_name || b.project_name;
         var displayProj = displayName + (b.scope_name ? ' - ' + b.scope_name : '');
-        /* Full-name tooltip: project (+ scope + client) — truncated label only shows 18 chars */
-        var fullProjName = b.project_name + (b.scope_name ? ' - ' + b.scope_name : '') + (b.client_name ? ' (' + b.client_name + ')' : '');
         html += '<span class="m-booking-hours">' + b.hours + 'h</span> ' +
-          '<span class="booking-project" title="' + escAttr(fullProjName) + '">' + esc(truncate(displayProj, 18)) + '</span>';
+          '<span class="booking-project">' + esc(truncate(displayProj, 18)) + '</span>';
       }
-      // Show resize handle for end of span or solo booking (cls is null)
       if (!si || si.cls === 'span-e' || !si.cls) {
         html += '<div class="resize-handle"></div>';
       }
-      // Show split handle for span-start and span-middle (split point between days)
       if (si && (si.cls === 'span-s' || si.cls === 'span-m')) {
         html += '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>';
       }
@@ -205,7 +215,6 @@ function buildMonthResourceRow(r, days, bMap, lMap) {
 
     /* Utilization bar */
     if (totalH > 0 && !weekend) {
-      var maxH = r.hours_per_day || 8;
       var pct = Math.min(Math.round((totalH / maxH) * 100), 100);
       var barCls = pct >= 100 ? 'red' : (pct >= 75 ? 'yellow' : 'green');
       html += '<div class="m-util-bar"><div class="m-util-fill ' + barCls + '" style="width:' + pct + '%"></div></div>';
@@ -490,7 +499,15 @@ document.addEventListener('DOMContentLoaded', function () {
     var tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
     if (isModalOpen()) return;
-    // Ignore modified keys (except we don't use them)
+    // Cmd/Ctrl + Z: Undo last schedule action
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
+      if (typeof undoLastScheduleAction === 'function' && undoLastScheduleAction()) {
+        e.preventDefault();
+      }
+      return;
+    }
+
+    // Ignore modified keys for navigation shortcuts
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     if (e.key === 'ArrowLeft') {
@@ -512,6 +529,14 @@ document.addEventListener('DOMContentLoaded', function () {
       e.preventDefault();
       var monthBtn = document.querySelector('#view-toggle .view-btn[data-view="month"]');
       if (monthBtn) monthBtn.click();
+    } else if (e.key === 'n' || e.key === 'N') {
+      var perms = window.state.permissions || {};
+      if (!perms.book_others) return;
+      e.preventDefault();
+      showBookingModal();
+    } else if (e.key === '?') {
+      e.preventDefault();
+      if (typeof toggleShortcutsPopover === 'function') toggleShortcutsPopover();
     }
   });
 });

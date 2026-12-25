@@ -83,8 +83,9 @@ module.exports = function register(router, ctx) {
   }
 
   /**
-   * Shift many bookings by day_delta in one transaction (preserves ids + split_after).
-   * Body: { ids: number[], day_delta: number, force?: boolean }
+   * Shift many bookings by day_delta (and/or reassign to target_resource_id) in one transaction.
+   * Preserves ids + split_after.
+   * Body: { ids: number[], day_delta: number, target_resource_id?: number, force?: boolean }
    */
   router.post('/bookings/shift', (req, res) => {
     const entId = req.user?.enterprise_id;
@@ -92,7 +93,10 @@ module.exports = function register(router, ctx) {
     if (!canBookResource(req.user)) return res.status(403).json({ error: L(req, 'common.forbidden') });
 
     const ids = Array.isArray(req.body.ids) ? req.body.ids.map(Number).filter(Boolean) : [];
-    const dayDelta = parseInt(req.body.day_delta, 10);
+    const dayDelta = req.body.day_delta != null ? parseInt(req.body.day_delta, 10) : 0;
+    const rawTargetRid = req.body.target_resource_id != null && req.body.target_resource_id !== ''
+      ? Number(req.body.target_resource_id)
+      : null;
     const force = !!req.body.force;
     if (!ids.length) return res.status(400).json({ error: L(req, 'bookings.missing_ids') });
     // The duplicate check binds one placeholder per id; SQLite caps bound
@@ -101,8 +105,22 @@ module.exports = function register(router, ctx) {
     if (ids.length > MAX_BATCH_IDS) {
       return res.status(400).json({ error: L(req, 'bookings.too_many_ids', { max: MAX_BATCH_IDS }) });
     }
-    if (!Number.isFinite(dayDelta) || dayDelta === 0) {
+    if (!Number.isFinite(dayDelta)) {
       return res.status(400).json({ error: L(req, 'bookings.bad_day_delta') });
+    }
+    if (rawTargetRid !== null && (!Number.isSafeInteger(rawTargetRid) || rawTargetRid <= 0)) {
+      return res.status(400).json({ error: L(req, 'common.resource_not_found') });
+    }
+
+    let targetResource = null;
+    if (rawTargetRid !== null) {
+      targetResource = authz.getResourceInEnterprise(rawTargetRid, entId);
+      if (!targetResource) {
+        return res.status(400).json({ error: L(req, 'common.resource_not_found') });
+      }
+      if (targetResource.is_archived) {
+        return res.status(400).json({ error: L(req, 'resources.archived') });
+      }
     }
 
     const getBk = db.prepare(`
@@ -123,13 +141,21 @@ module.exports = function register(router, ctx) {
       bookings.push(b);
     }
 
-    const movingIds = new Set(bookings.map((b) => b.id));
+    const isReassign = rawTargetRid !== null && bookings.some((b) => b.resource_id !== rawTargetRid);
+    if (dayDelta === 0 && !isReassign) {
+      return res.status(400).json({ error: L(req, 'bookings.bad_day_delta') });
+    }
+    if (isReassign && !canEditBooking(req.user, { resource_id: rawTargetRid })) {
+      return res.status(403).json({ error: L(req, 'bookings.only_move_own') });
+    }
+
     const planned = bookings.map((b) => ({
       ...b,
-      new_date: addDaysYmd(b.date, dayDelta),
+      new_resource_id: rawTargetRid !== null ? rawTargetRid : b.resource_id,
+      new_date: dayDelta !== 0 ? addDaysYmd(b.date, dayDelta) : b.date,
     }));
 
-    // Duplicate: another booking (not in moving set) already on target day for same project/scope
+    // Duplicate: another booking (not in moving set) already on target day for same resource/project/scope
     const dupCheck = db.prepare(`
       SELECT id FROM bookings
       WHERE resource_id = ? AND project_id = ? AND date = ?
@@ -143,7 +169,7 @@ module.exports = function register(router, ctx) {
     for (const p of planned) {
       const scopeId = p.project_scope_id != null ? p.project_scope_id : null;
       const hit = dupCheck.get(
-        p.resource_id,
+        p.new_resource_id,
         p.project_id,
         p.new_date,
         scopeId,
@@ -159,7 +185,7 @@ module.exports = function register(router, ctx) {
     );
     const leaveConflicts = [];
     for (const p of planned) {
-      if (leaveOn.get(p.resource_id, p.new_date)) {
+      if (leaveOn.get(p.new_resource_id, p.new_date)) {
         leaveConflicts.push({
           type: 'leave_conflict',
           date: p.new_date,
@@ -186,10 +212,10 @@ module.exports = function register(router, ctx) {
       });
     }
 
-    const upd = db.prepare('UPDATE bookings SET date = ? WHERE id = ?');
+    const upd = db.prepare('UPDATE bookings SET date = ?, resource_id = ? WHERE id = ?');
     const run = db.transaction(() => {
       for (const p of planned) {
-        upd.run(p.new_date, p.id);
+        upd.run(p.new_date, p.new_resource_id, p.id);
       }
     });
     run();
@@ -200,11 +226,22 @@ module.exports = function register(router, ctx) {
       action: 'booking.shift',
       entityType: 'booking',
       entityId: ids[0],
-      details: { ids, day_delta: dayDelta },
+      details: { ids, day_delta: dayDelta, target_resource_id: rawTargetRid },
     });
 
-    const resourceIds = [...new Set(bookings.map((b) => b.resource_id))];
-    res.json({ ok: true, ids, day_delta: dayDelta, resource_ids: resourceIds });
+    const resourceIds = [
+      ...new Set([
+        ...bookings.map((b) => b.resource_id),
+        ...planned.map((p) => p.new_resource_id),
+      ]),
+    ];
+    res.json({
+      ok: true,
+      ids,
+      day_delta: dayDelta,
+      target_resource_id: rawTargetRid,
+      resource_ids: resourceIds,
+    });
     sseBroadcast(entId, 'schedule-change', { action: 'shift', ids, resource_ids: resourceIds }, req.user?.id);
   });
 

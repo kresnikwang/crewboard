@@ -22,77 +22,77 @@
  * ============================================================ */
 :root {
   /* --- 主色系 --- */
-  --bs-primary:           var(--primary);   /* = --primary (品牌蓝) */
-  --bs-primary-rgb:       46, 107, 196;
+  --bs-primary:           var(--primary);
+  --bs-primary-rgb:       37, 99, 235;
   --bs-primary-text-emphasis:  var(--primary-hover);
-  --bs-primary-bg-subtle: var(--primary-light);   /* = --primary-light */
+  --bs-primary-bg-subtle: var(--primary-light);
   --bs-primary-border-subtle: var(--primary-light);
 
   /* --- 语义色 --- */
-  --bs-success:           #10B981;   /* = --success */
+  --bs-success:           #10B981;
   --bs-success-rgb:       16, 185, 129;
-  --bs-warning:           #FFC832;   /* = --warning (品牌金黄) */
-  --bs-warning-rgb:       255, 200, 50;
-  --bs-danger:            #EF4444;   /* = --danger */
+  --bs-warning:           #F59E0B;
+  --bs-warning-rgb:       245, 158, 11;
+  --bs-danger:            #EF4444;
   --bs-danger-rgb:        239, 68, 68;
 
   /* --- 页面背景与表面 --- */
-  --bs-body-bg:           #FEFAF5;   /* = --bg (暖米色) */
-  --bs-body-bg-rgb:       254, 250, 245;
-  --bs-secondary-bg:      #FFFFFF;   /* = --surface */
-  --bs-tertiary-bg:       #FEFAF5;
+  --bs-body-bg:           #F8F9FB;
+  --bs-body-bg-rgb:       248, 249, 251;
+  --bs-secondary-bg:      #FFFFFF;
+  --bs-tertiary-bg:       #F3F4F6;
 
   /* --- 文字 --- */
-  --bs-body-color:        #1A1A1A;   /* = --text */
-  --bs-body-color-rgb:    26, 26, 26;
+  --bs-body-color:        #111827;
+  --bs-body-color-rgb:    17, 24, 39;
   --bs-secondary-color:   var(--text-secondary);
   --bs-tertiary-color:    var(--text-tertiary);
-  --bs-emphasis-color:    #1A1A1A;
+  --bs-emphasis-color:    #111827;
 
   /* --- 边框 --- */
-  --bs-border-color:      #E8E0D8;   /* = --border (暖灰) */
-  --bs-border-color-translucent: rgba(232, 224, 216, 0.5);
+  --bs-border-color:      #E5E7EB;
+  --bs-border-color-translucent: rgba(15, 23, 42, 0.08);
 
   /* --- 圆角 --- */
-  --bs-border-radius:     10px;      /* = --radius */
+  --bs-border-radius:     10px;
   --bs-border-radius-sm:  6px;
   --bs-border-radius-lg:  12px;
-  --bs-border-radius-xl:  16px;
+  --bs-border-radius-xl:  14px;
   --bs-border-radius-pill: 50rem;
 
   /* --- 字体 --- */
-  --bs-body-font-family:  'Inter', -apple-system, BlinkMacSystemFont, sans-serif; /* = --font */
-  --bs-body-font-size:    0.875rem;  /* 14px，与 Crewboard 基准字号一致 */
+  --bs-body-font-family:  'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --bs-body-font-size:    0.875rem;
   --bs-body-line-height:  1.5;
 
   /* --- 阴影 --- */
-  --bs-box-shadow:        0 2px 8px rgba(30, 58, 110, 0.06);  /* = --shadow */
-  --bs-box-shadow-sm:     0 1px 2px rgba(30, 58, 110, 0.04);
-  --bs-box-shadow-lg:     0 4px 12px rgba(30, 58, 110, 0.10);
+  --bs-box-shadow:        0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.04);
+  --bs-box-shadow-sm:     0 1px 2px rgba(15, 23, 42, 0.05);
+  --bs-box-shadow-lg:     0 8px 24px rgba(15, 23, 42, 0.08);
 
   /* --- 链接 --- */
   --bs-link-color:        var(--primary);
-  --bs-link-color-rgb:    46, 107, 196;
+  --bs-link-color-rgb:    37, 99, 235;
   --bs-link-hover-color:  var(--primary-hover);
 
   /* --- 组件 --- */
   --bs-card-bg:           #FFFFFF;
-  --bs-card-border-color: #E8E0D8;
-  --bs-card-border-radius: 8px;
-  --bs-card-box-shadow:   0 1px 3px rgba(0, 0, 0, 0.08);
+  --bs-card-border-color: #E5E7EB;
+  --bs-card-border-radius: 10px;
+  --bs-card-box-shadow:   0 1px 2px rgba(15, 23, 42, 0.04);
 
   --bs-modal-bg:          #FFFFFF;
-  --bs-modal-border-radius: 12px;
-  --bs-modal-box-shadow:  0 20px 60px rgba(0, 0, 0, 0.15);
+  --bs-modal-border-radius: 14px;
+  --bs-modal-box-shadow:  0 20px 50px rgba(15, 23, 42, 0.16);
 
   --bs-input-bg:          #FFFFFF;
-  --bs-input-border-color: #E8E0D8;
+  --bs-input-border-color: #E5E7EB;
   --bs-input-focus-border-color: var(--primary);
-  --bs-input-focus-box-shadow: 0 0 0 3px var(--primary-light);
+  --bs-input-focus-box-shadow: var(--focus-ring);
 
   --bs-btn-font-family:   'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --bs-btn-font-size:     0.8125rem; /* 13px */
-  --bs-btn-border-radius: 6px;
+  --bs-btn-font-size:     0.8125rem;
+  --bs-btn-border-radius: 8px;
 }
 
 /* ============================================================
@@ -105,8 +105,8 @@
 body {
   font-size: 14px;
   font-family: var(--font, 'Inter', -apple-system, BlinkMacSystemFont, sans-serif);
-  color: var(--text, #1A1A1A);
-  background-color: var(--bg, #FEFAF5);
+  color: var(--text, #111827);
+  background-color: var(--bg, #F8F9FB);
 }
 
 /* 确保 box-sizing 一致（Reboot 已设置，这里做兜底） */
@@ -453,7 +453,7 @@ body {
 /* 背景色 */
 .bg-primary-light { background-color: var(--primary-light) !important; }
 .bg-surface       { background-color: #FFFFFF !important; }
-.bg-app           { background-color: #FEFAF5 !important; }
+.bg-app           { background-color: var(--bg) !important; }
 
 /* 边框 */
 .border-primary-custom { border-color: var(--primary) !important; }
@@ -923,52 +923,151 @@ body.modal-open {
   padding: 0 !important; /* 覆盖 Bootstrap p-3，使用 gap 控制间距 */
 }
 
-/* ---- Toast 元素样式（覆盖 Bootstrap 默认白色背景，保持 Crewboard 深色风格） ---- */
+/* ---- Toast 元素样式（现代克制深色浮层 + 语义圆点 + Undo 操作按钮） ---- */
 .toast.toast-success,
 .toast.toast-error,
-.toast.toast-info {
-  border: none;
-  border-radius: 8px;
+.toast.toast-info,
+.toast.toast-warning {
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 10px;
   font-size: 13px;
   font-family: var(--font);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.12);
   pointer-events: auto;
-  min-width: 220px;
-  max-width: 360px;
-  color: #fff;
-  /* Bootstrap Toast 默认背景为白色，这里覆盖 */
+  min-width: 240px;
+  max-width: 420px;
+  color: #F9FAFB;
+  background: #18181B;
+  position: relative;
+  overflow: hidden;
   --bs-toast-bg: transparent;
   --bs-toast-border-color: transparent;
-  --bs-toast-color: #fff;
+  --bs-toast-color: #F9FAFB;
 }
 
-.toast.toast-success { background: #059669; }
-.toast.toast-error   { background: #DC2626; }
-.toast.toast-info    { background: #3B7DDD; }
+.toast.toast-success .toast-icon { color: #34D399; }
+.toast.toast-error   { background: #991B1B; border-color: rgba(254, 202, 202, 0.2); }
+.toast.toast-error .toast-icon   { color: #FCA5A5; }
+.toast.toast-info .toast-icon    { color: #60A5FA; }
+.toast.toast-warning { background: #272116; border-color: rgba(245, 158, 11, 0.35); }
+.toast.toast-warning .toast-icon { color: #FBBF24; }
 
 /* Toast body 内边距 */
 .toast.toast-success .toast-body,
 .toast.toast-error .toast-body,
-.toast.toast-info .toast-body {
-  padding: 12px 20px;
-  color: #fff;
+.toast.toast-info .toast-body,
+.toast.toast-warning .toast-body {
+  padding: 10px 14px;
+  color: #F9FAFB;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 /* Toast 图标 */
 .toast-icon {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   flex-shrink: 0;
-  opacity: 0.9;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.10);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* Toast 文字 */
 .toast-msg {
   flex: 1;
   line-height: 1.4;
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* Toast 内联操作按钮（如 撤销） */
+.toast-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.12);
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color .15s var(--ease-out), border-color .15s var(--ease-out), transform .1s var(--ease-out);
+}
+.toast-action-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+.toast-action-btn:active {
+  transform: scale(0.96);
+}
+.toast-action-btn:focus-visible {
+  outline: 2px solid #93C5FD;
+  outline-offset: 2px;
+}
+.toast-action-btn kbd {
+  font-family: var(--font);
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.72;
+  background: rgba(255, 255, 255, 0.12);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+/* Toast 关闭按钮 */
+.toast-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.55);
+  border-radius: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 14px;
+  line-height: 1;
+  transition: background-color .15s var(--ease-out), color .15s var(--ease-out);
+}
+.toast-dismiss-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #FFFFFF;
+}
+.toast-dismiss-btn:focus-visible {
+  outline: 2px solid #93C5FD;
+  outline-offset: 2px;
+}
+
+/* Toast 撤销倒计时进度条 */
+.toast-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(255, 255, 255, 0.38);
+  transform-origin: left center;
+  animation: toastCountdown var(--toast-duration, 6000ms) linear forwards;
+}
+.toast:hover .toast-progress,
+.toast:focus-within .toast-progress {
+  animation-play-state: paused;
+}
+@keyframes toastCountdown {
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
 }
 
 /* Bootstrap Toast show/hide 动画 */
@@ -1121,23 +1220,26 @@ body.modal-open {
 
 /* ================================================================
    【排班页面视图切换按钮】
-   view-toggle btn-group 内的 view-btn 激活态
+   Segmented Control 风格：浅灰轨道 + 白色立体选中项
    ================================================================ */
 .view-toggle.btn-group .view-btn.active {
-  background: var(--primary);
-  color: #fff;
-  border-color: var(--primary);
+  background: var(--surface);
+  color: var(--text);
+  border-color: rgba(15, 23, 42, 0.06);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
   z-index: 1;
 }
 .view-toggle.btn-group .view-btn:not(.active) {
-  background: var(--surface);
-  color: var(--text);
-  border-color: var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  border-color: transparent;
+  box-shadow: none;
 }
 .view-toggle.btn-group .view-btn:not(.active):hover {
-  background: var(--primary-light);
-  color: var(--primary);
-  border-color: var(--primary);
+  background: rgba(15, 23, 42, 0.04);
+  color: var(--text);
+  border-color: transparent;
 }
 
 /* ============================================================
@@ -1146,25 +1248,27 @@ body.modal-open {
 
 /* ================================================================
    【移动端顶部导航栏】
-   默认隐藏，≤768px 时显示
+   默认隐藏，≤768px 时显示（浅色极简风）
    ================================================================ */
 .mobile-topbar {
   display: none;
   position: fixed;
   top: 0; left: 0; right: 0;
   height: 52px;
-  background: var(--sidebar-bg);
-  color: #fff;
+  background: var(--surface);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
   align-items: center;
   padding: 0 16px;
   gap: 12px;
   z-index: 1040;
-  box-shadow: 0 2px 8px rgba(0,0,0,.2);
+  box-shadow: var(--shadow-xs);
 }
-.mobile-topbar .logo {
+.mobile-topbar .logo,
+.mobile-topbar .mobile-logo-container {
   font-size: 15px;
   font-weight: 600;
-  color: #fff;
+  color: var(--text);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1173,30 +1277,30 @@ body.modal-open {
 .hamburger-btn {
   background: none;
   border: none;
-  color: #fff;
+  color: var(--text);
   cursor: pointer;
   padding: 6px;
-  border-radius: 6px;
+  border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
   transition: background .15s;
 }
-.hamburger-btn:hover { background: rgba(255,255,255,.12); }
+.hamburger-btn:hover { background: var(--hover); }
 
 /* Sidebar close button (mobile only) */
 .sidebar-close-btn {
   display: none;
   background: none;
   border: none;
-  color: rgba(255,255,255,.7);
+  color: var(--text-secondary);
   cursor: pointer;
   padding: 4px;
-  border-radius: 4px;
-  transition: color .15s;
+  border-radius: 6px;
+  transition: color .15s, background .15s;
   margin-left: auto;
 }
-.sidebar-close-btn:hover { color: #fff; }
+.sidebar-close-btn:hover { color: var(--text); background: var(--hover); }
 
 /* Sidebar overlay */
 .sidebar-overlay {
@@ -1394,26 +1498,26 @@ body.modal-open {
    Interface polish pass — tactile controls, explicit transitions, depth
    ================================================================ */
 .btn:not(.btn-close) {
-  min-height: 40px;
+  min-height: 36px;
   border-radius: 8px;
   transition: background-color .15s var(--ease-out), border-color .15s var(--ease-out), color .15s var(--ease-out), box-shadow .15s var(--ease-out), transform .1s var(--ease-out);
 }
 
 .btn:not(.btn-close):active {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .btn-sm {
-  min-height: 32px;
+  min-height: 30px;
   border-radius: 7px;
 }
 
 .btn-primary {
-  box-shadow: 0 1px 2px rgba(59,125,221,.20), 0 8px 18px rgba(59,125,221,.14);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.16), 0 1px 2px rgba(15,23,42,.12);
 }
 
 .btn-primary:hover {
-  box-shadow: 0 2px 4px rgba(59,125,221,.18), 0 12px 28px rgba(59,125,221,.18);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.16), 0 3px 10px rgba(37,99,235,.22);
 }
 
 .form-control,
@@ -1455,7 +1559,8 @@ body.modal-open {
 
 .modal-content,
 #modal-overlay .modal-content {
-  border-radius: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
   box-shadow: var(--shadow-lg);
 }
 
@@ -1474,42 +1579,50 @@ body.modal-open {
 .report-presets.btn-group .btn-ghost:active,
 .hamburger-btn:active,
 .sidebar-close-btn:active {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .view-toggle.btn-group {
   padding: 3px;
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--bg-secondary);
+  border: 1px solid var(--border);
 }
 
 .view-toggle.btn-group .view-btn.btn {
-  min-height: 34px;
-  border-radius: 7px !important;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px !important;
+  border: 1px solid transparent;
 }
 
 .view-toggle.btn-group .view-btn.btn.active {
-  box-shadow: var(--shadow-sm);
+  background: var(--surface);
+  color: var(--text);
+  border-color: rgba(15, 23, 42, 0.06);
+  box-shadow: var(--shadow-xs);
 }
 
 .table,
 .res-table.table,
 .pc-table.table,
 .report-table.table {
-  --bs-table-border-color: rgba(232, 224, 216, 0.74);
+  --bs-table-border-color: var(--border-subtle);
 }
 
 .res-table.table tbody tr:hover,
 .pc-table.table tbody tr:hover,
 .report-table.table tbody tr:hover {
-  box-shadow: inset 3px 0 0 rgba(59,125,221,.24);
+  box-shadow: inset 3px 0 0 rgba(37, 99, 235, 0.28);
 }
 
 .toast.toast-error,
 .toast.toast-info,
-.toast.toast-success {
-  border-radius: 12px;
-  box-shadow: var(--shadow-lg);
+.toast.toast-success,
+.toast.toast-warning {
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.12);
 }
 
 .toast:not(.show),
