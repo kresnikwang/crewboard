@@ -284,7 +284,10 @@ async function executeUndoEntry(entry) {
   }
 }
 
-function pushScheduleUndo(label, undoFn, toastType) {
+function pushScheduleUndo(label, undoFn, optsOrType) {
+  var opts = (optsOrType && typeof optsOrType === 'object')
+    ? optsOrType
+    : { toastType: typeof optsOrType === 'string' ? optsOrType : 'success' };
   var ownerKey = currentUndoOwnerKey();
   if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
     _scheduleUndoStack = [];
@@ -297,6 +300,7 @@ function pushScheduleUndo(label, undoFn, toastType) {
   var entry = {
     label: label,
     undoFn: undoFn,
+    remapIds: typeof opts.remapIds === 'function' ? opts.remapIds : null,
     ownerKey: ownerKey,
     done: false,
     toastCtrl: null
@@ -305,7 +309,7 @@ function pushScheduleUndo(label, undoFn, toastType) {
   if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
 
   var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
-  entry.toastCtrl = toast(label, toastType || 'success', {
+  entry.toastCtrl = toast(label, opts.toastType || 'success', {
     actionLabel: t('schedule.undo'),
     actionHint: hint,
     duration: 6500,
@@ -315,6 +319,19 @@ function pushScheduleUndo(label, undoFn, toastType) {
   });
   _activeUndoToast = entry.toastCtrl;
   return entry;
+}
+
+function remapUndoStackIds(oldToNewMap) {
+  if (!oldToNewMap) return;
+  var keys = Object.keys(oldToNewMap);
+  if (!keys.length) return;
+  for (var i = 0; i < _scheduleUndoStack.length; i++) {
+    var entry = _scheduleUndoStack[i];
+    if (!entry || entry.done) continue;
+    if (typeof entry.remapIds === 'function') {
+      entry.remapIds(oldToNewMap);
+    }
+  }
 }
 
 function undoLastScheduleAction() {
@@ -334,17 +351,21 @@ window.undoLastScheduleAction = undoLastScheduleAction;
 /**
  * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
  * Applies optimistic clones immediately, recreates contiguous segments on the server,
- * restores any split_after markers, and syncs real IDs.
+ * restores any split_after markers, remaps old->new IDs across the undo stack,
+ * and reconciles IDs in place.
  */
 async function restoreDeletedBookings(snapshots) {
   if (!snapshots || !snapshots.length) return;
   var ridsMap = Object.create(null);
+  var tempByOldId = Object.create(null);
   var tempClones = snapshots.map(function (b) {
     ridsMap[b.resource_id] = true;
-    return Object.assign({}, b, {
+    var clone = Object.assign({}, b, {
       id: nextTempBookingId(),
       _optimistic: true
     });
+    if (b.id != null) tempByOldId[b.id] = clone;
+    return clone;
   });
   var affectedRids = Object.keys(ridsMap).map(Number);
   var tempIds = tempClones.map(function (c) { return c.id; });
@@ -369,6 +390,8 @@ async function restoreDeletedBookings(snapshots) {
 
   try {
     var splitRestoreJobs = [];
+    var oldToNewMap = Object.create(null);
+    var allMatched = true;
     var bucketKeys = Object.keys(buckets);
     for (var bi = 0; bi < bucketKeys.length; bi++) {
       var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
@@ -408,10 +431,21 @@ async function restoreDeletedBookings(snapshots) {
         var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
         if (newIds.length === seg.length) {
           for (var j = 0; j < seg.length; j++) {
+            var oldId = seg[j].id;
+            var newId = newIds[j];
+            if (oldId != null) {
+              oldToNewMap[oldId] = newId;
+              if (tempByOldId[oldId]) {
+                tempByOldId[oldId].id = newId;
+                delete tempByOldId[oldId]._optimistic;
+              }
+            }
             if (seg[j].split_after === 1 || seg[j].split_after === true) {
-              splitRestoreJobs.push(newIds[j]);
+              splitRestoreJobs.push(newId);
             }
           }
+        } else {
+          allMatched = false;
         }
       }
     }
@@ -423,7 +457,13 @@ async function restoreDeletedBookings(snapshots) {
       });
     }
 
-    reloadAfterMutation(affectedRids);
+    remapUndoStackIds(oldToNewMap);
+    if (allMatched) {
+      invalidateScheduleApiCaches();
+      renderScheduleRowsOptimistic(affectedRids);
+    } else {
+      reloadAfterMutation(affectedRids);
+    }
   } catch (err) {
     // Rollback temp clones on error
     var tempSet = Object.create(null);

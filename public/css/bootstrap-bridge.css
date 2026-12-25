@@ -928,6 +928,7 @@ body.modal-open {
 .toast.toast-error,
 .toast.toast-info,
 .toast.toast-warning {
+  display: block;
   border: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 10px;
   font-size: 13px;

@@ -267,6 +267,83 @@ async function main() {
     const mgrRes = await request('POST', '/api/resources', { name: 'mgr-x' }, aManager.token);
     assert('manager 不能创建 resource', mgrRes.status === 403, `status=${mgrRes.status}`);
 
+    // ── Cross-resource shift / reassignment security & permissions ───
+    console.log('\n📋 Booking shift & cross-resource reassignment');
+    const aRes2 = await request('POST', '/api/resources', { name: 'A成员2', role: 'Dev' }, a.token);
+    const aResArchived = await request('POST', '/api/resources', { name: 'A存档成员', role: 'Dev' }, a.token);
+    const aResDeleted = await request('POST', '/api/resources', { name: 'A删除成员', role: 'Dev' }, a.token);
+    assert('创建改派目标/存档/删除测试资源', aRes2.status === 200 && aResArchived.status === 200 && aResDeleted.status === 200);
+    const archRes = await request('PATCH', `/api/resources/${aResArchived.body.id}/archive`, null, a.token);
+    const delRes = await request('DELETE', `/api/resources/${aResDeleted.body.id}`, null, a.token);
+    assert('归档与删除测试资源成功', archRes.status === 200 && delRes.status === 200);
+
+    // 1. Manager CAN reassign their own booking to another active resource in same enterprise
+    const mgrReassign = await request('POST', '/api/bookings/shift', {
+      ids: [mgrBook.body.id],
+      day_delta: 0,
+      target_resource_id: aRes2.body.id,
+    }, aManager.token);
+    assert('manager 可将自己创建的排程改派给同企业活跃成员', mgrReassign.status === 200 && mgrReassign.body.ok === true,
+      `status=${mgrReassign.status} body=${JSON.stringify(mgrReassign.body)}`);
+
+    // 2. Manager CANNOT reassign an admin-created booking on a project they don't manage
+    const adminOwnedBk = await request('POST', '/api/bookings', {
+      resource_id: aRes.body.id,
+      project_id: aProj.body.id,
+      date: '2030-02-06',
+      hours: 4,
+    }, a.token);
+    assert('admin 创建非 manager 管辖排程', adminOwnedBk.status === 200, JSON.stringify(adminOwnedBk.body));
+    const mgrReassignOthers = await request('POST', '/api/bookings/shift', {
+      ids: [adminOwnedBk.body.id],
+      day_delta: 0,
+      target_resource_id: aRes2.body.id,
+    }, aManager.token);
+    assert('manager 不能改派他人非管辖项目的排程', mgrReassignOthers.status === 403, `status=${mgrReassignOthers.status}`);
+
+    // 3. Basic user CANNOT shift / reassign
+    const basicShift = await request('POST', '/api/bookings/shift', {
+      ids: [mgrBook.body.id],
+      day_delta: 1,
+      target_resource_id: aRes.body.id,
+    }, aBasic.token);
+    assert('basic 不能改派排程', basicShift.status === 403, `status=${basicShift.status}`);
+
+    // 4. Tenant A CANNOT reassign a booking onto Tenant B's resource
+    const crossTenantReassign = await request('POST', '/api/bookings/shift', {
+      ids: [adminOwnedBk.body.id],
+      day_delta: 0,
+      target_resource_id: bRes.body.id,
+    }, a.token);
+    assert('租户 A 不能将排程改派给租户 B 的资源', crossTenantReassign.status === 400,
+      `status=${crossTenantReassign.status} body=${JSON.stringify(crossTenantReassign.body)}`);
+
+    // 5. Cannot reassign onto archived resource
+    const archivedReassign = await request('POST', '/api/bookings/shift', {
+      ids: [adminOwnedBk.body.id],
+      day_delta: 0,
+      target_resource_id: aResArchived.body.id,
+    }, a.token);
+    assert('不能将排程改派给已归档成员', archivedReassign.status === 400,
+      `status=${archivedReassign.status} body=${JSON.stringify(archivedReassign.body)}`);
+
+    // 6. Cannot reassign onto soft-deleted (is_active = 0) resource
+    const deletedReassign = await request('POST', '/api/bookings/shift', {
+      ids: [adminOwnedBk.body.id],
+      day_delta: 0,
+      target_resource_id: aResDeleted.body.id,
+    }, a.token);
+    assert('不能将排程改派给已删除成员', deletedReassign.status === 400,
+      `status=${deletedReassign.status} body=${JSON.stringify(deletedReassign.body)}`);
+
+    // 7. Reassign back cleanly as manager (same day_delta: 0)
+    const mgrReassignBack = await request('POST', '/api/bookings/shift', {
+      ids: [mgrBook.body.id],
+      day_delta: 0,
+      target_resource_id: aRes.body.id,
+    }, aManager.token);
+    assert('manager 可改派回原成员', mgrReassignBack.status === 200, JSON.stringify(mgrReassignBack.body));
+
     // basic timesheet only for own resource_id
     if (aBasic.user?.resource_id) {
       const ownTs = await request('POST', '/api/timesheets', {

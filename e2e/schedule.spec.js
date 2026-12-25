@@ -333,7 +333,7 @@ test.describe('Schedule UI', () => {
 
       const block = page.locator(`.booking-block[data-booking-id="${bookingId}"]`);
       const targetCell = page.locator(`.booking-cell[data-resource="${state.resourceId}"][data-date="${dates[2]}"]`);
-      await block.scrollIntoViewIfNeeded();
+      await block.evaluate((el) => el.scrollIntoView({ block: 'center' }));
       await expect(block).toBeVisible();
       await expect(targetCell).toBeVisible();
 
@@ -492,13 +492,25 @@ test.describe('Schedule UI', () => {
       await undoHours;
       await expect(blockA).toContainText('4h');
 
-      // 3. Project Spotlight dims unrelated bookings
+      // 3. Project Spotlight dims unrelated bookings & clears when switching to a week without that project
       await page.locator('#schedule-filter-project').selectOption(String(projAId));
       await expect(page.locator('#schedule-grid')).toHaveClass(/schedule-spotlight-active/);
       await expect(page.locator(`.booking-block[data-booking-id="${bkAId}"]`)).toHaveClass(/spotlight-match/);
       await expect(page.locator(`.booking-block[data-booking-id="${bkBId}"]`)).not.toHaveClass(/spotlight-match/);
-      await page.locator('#schedule-filter-clear').click();
+
+      // Switch to next week (no projA bookings) → spotlight must auto-clear instead of dimming everything
+      await page.locator('#schedule-next').click();
       await expect(page.locator('#schedule-grid')).not.toHaveClass(/schedule-spotlight-active/);
+      await page.locator('#schedule-prev').click();
+      await expect(page.locator(`.booking-block[data-booking-id="${bkAId}"]`)).toBeVisible();
+
+      // 3b. Schedule search bar supports pinyin matching
+      const schedSearch = page.locator('#schedule-filter-search');
+      await schedSearch.fill('gaipaimubiao');
+      await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`).first()).toBeVisible();
+      await expect(page.locator(`.booking-cell[data-resource="${state.resourceId}"]`)).toHaveCount(0);
+      await page.locator('#schedule-search-clear').click();
+      await expect(page.locator(`.booking-cell[data-resource="${state.resourceId}"]`).first()).toBeVisible();
 
       // 4. Cross-resource vertical drag reassign + Undo
       const targetCell = page.locator(`.booking-cell[data-resource="${targetResId}"][data-date="${monday}"]`);

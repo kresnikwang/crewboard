@@ -450,6 +450,10 @@ window.splitBooking = function (id) {
         renderScheduleRowsOptimistic(splitRid);
         throw err;
       }
+    }, {
+      remapIds: function (idMap) {
+        if (idMap[clickedId] != null) clickedId = idMap[clickedId];
+      }
     });
   }).catch(function (err) {
     console.error('Split failed:', err);

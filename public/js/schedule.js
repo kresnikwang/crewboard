@@ -293,7 +293,10 @@
     }
   }
 
-  function pushScheduleUndo(label, undoFn, toastType) {
+  function pushScheduleUndo(label, undoFn, optsOrType) {
+    var opts = (optsOrType && typeof optsOrType === 'object')
+      ? optsOrType
+      : { toastType: typeof optsOrType === 'string' ? optsOrType : 'success' };
     var ownerKey = currentUndoOwnerKey();
     if (_undoOwnerKey && _undoOwnerKey !== ownerKey) {
       _scheduleUndoStack = [];
@@ -306,6 +309,7 @@
     var entry = {
       label: label,
       undoFn: undoFn,
+      remapIds: typeof opts.remapIds === 'function' ? opts.remapIds : null,
       ownerKey: ownerKey,
       done: false,
       toastCtrl: null
@@ -314,7 +318,7 @@
     if (_scheduleUndoStack.length > 20) _scheduleUndoStack.shift();
 
     var hint = isMacPlatform() ? '⌘Z' : 'Ctrl+Z';
-    entry.toastCtrl = toast(label, toastType || 'success', {
+    entry.toastCtrl = toast(label, opts.toastType || 'success', {
       actionLabel: t('schedule.undo'),
       actionHint: hint,
       duration: 6500,
@@ -324,6 +328,19 @@
     });
     _activeUndoToast = entry.toastCtrl;
     return entry;
+  }
+
+  function remapUndoStackIds(oldToNewMap) {
+    if (!oldToNewMap) return;
+    var keys = Object.keys(oldToNewMap);
+    if (!keys.length) return;
+    for (var i = 0; i < _scheduleUndoStack.length; i++) {
+      var entry = _scheduleUndoStack[i];
+      if (!entry || entry.done) continue;
+      if (typeof entry.remapIds === 'function') {
+        entry.remapIds(oldToNewMap);
+      }
+    }
   }
 
   function undoLastScheduleAction() {
@@ -343,17 +360,21 @@
   /**
    * Restore an array of deleted booking snapshots (used by Undo of shorten/delete).
    * Applies optimistic clones immediately, recreates contiguous segments on the server,
-   * restores any split_after markers, and syncs real IDs.
+   * restores any split_after markers, remaps old->new IDs across the undo stack,
+   * and reconciles IDs in place.
    */
   async function restoreDeletedBookings(snapshots) {
     if (!snapshots || !snapshots.length) return;
     var ridsMap = Object.create(null);
+    var tempByOldId = Object.create(null);
     var tempClones = snapshots.map(function (b) {
       ridsMap[b.resource_id] = true;
-      return Object.assign({}, b, {
+      var clone = Object.assign({}, b, {
         id: nextTempBookingId(),
         _optimistic: true
       });
+      if (b.id != null) tempByOldId[b.id] = clone;
+      return clone;
     });
     var affectedRids = Object.keys(ridsMap).map(Number);
     var tempIds = tempClones.map(function (c) { return c.id; });
@@ -378,6 +399,8 @@
 
     try {
       var splitRestoreJobs = [];
+      var oldToNewMap = Object.create(null);
+      var allMatched = true;
       var bucketKeys = Object.keys(buckets);
       for (var bi = 0; bi < bucketKeys.length; bi++) {
         var list = buckets[bucketKeys[bi]].slice().sort(function (a, b) {
@@ -417,10 +440,21 @@
           var newIds = Array.isArray(res && res.ids) ? res.ids : (res && res.id ? [res.id] : []);
           if (newIds.length === seg.length) {
             for (var j = 0; j < seg.length; j++) {
+              var oldId = seg[j].id;
+              var newId = newIds[j];
+              if (oldId != null) {
+                oldToNewMap[oldId] = newId;
+                if (tempByOldId[oldId]) {
+                  tempByOldId[oldId].id = newId;
+                  delete tempByOldId[oldId]._optimistic;
+                }
+              }
               if (seg[j].split_after === 1 || seg[j].split_after === true) {
-                splitRestoreJobs.push(newIds[j]);
+                splitRestoreJobs.push(newId);
               }
             }
+          } else {
+            allMatched = false;
           }
         }
       }
@@ -432,7 +466,13 @@
         });
       }
 
-      reloadAfterMutation(affectedRids);
+      remapUndoStackIds(oldToNewMap);
+      if (allMatched) {
+        invalidateScheduleApiCaches();
+        renderScheduleRowsOptimistic(affectedRids);
+      } else {
+        reloadAfterMutation(affectedRids);
+      }
     } catch (err) {
       // Rollback temp clones on error
       var tempSet = Object.create(null);
@@ -1379,6 +1419,12 @@
           renderScheduleRowsOptimistic(rid);
           throw err;
         }
+      }, {
+        remapIds: function (idMap) {
+          for (var i = 0; i < idsToUndo.length; i++) {
+            if (idMap[idsToUndo[i]] != null) idsToUndo[i] = idMap[idsToUndo[i]];
+          }
+        }
       });
     } else {
       toast(undoLabel, 'success');
@@ -2117,10 +2163,13 @@
 
       var targetDates = groupSegment.map(function (b) { return addDaysYmd(b.date, delta); });
       var excludeMap = copyMode ? null : movingIds;
+      var segScopeId = booking.project_scope_id != null ? booking.project_scope_id : null;
       var hasDup = targetDates.some(function (nd) {
         return _allBookings.some(function (other) {
+          var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
           return other.resource_id === targetRid &&
                  other.project_id === booking.project_id &&
+                 otherScopeId === segScopeId &&
                  other.date === nd &&
                  (!excludeMap || !excludeMap[other.id]);
         });
@@ -2252,9 +2301,12 @@
         var newIdx = oldIdx + appliedDelta;
         if (newIdx >= 0 && newIdx < dates.length) {
           var newDate = dates[newIdx];
+          var bScopeId = b.project_scope_id != null ? b.project_scope_id : null;
           var hasConflict = _allBookings.some(function (other) {
+            var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
             return other.resource_id === targetRid &&
                    other.project_id === b.project_id &&
+                   otherScopeId === bScopeId &&
                    other.date === newDate &&
                    (!excludeMap || !excludeMap[other.id]);
           });
@@ -2361,6 +2413,18 @@
               applyLocalMove(appliedDelta, targetRid);
               renderScheduleRowsOptimistic(affectedRids);
               throw err;
+            }
+          }, {
+            remapIds: function (idMap) {
+              for (var i = 0; i < moveIds.length; i++) {
+                var oldId = moveIds[i];
+                if (idMap[oldId] != null) {
+                  var newId = idMap[oldId];
+                  moveIds[i] = newId;
+                  delete movingIds[oldId];
+                  movingIds[newId] = true;
+                }
+              }
             }
           });
         })
@@ -4886,6 +4950,10 @@
           renderScheduleRowsOptimistic(splitRid);
           throw err;
         }
+      }, {
+        remapIds: function (idMap) {
+          if (idMap[clickedId] != null) clickedId = idMap[clickedId];
+        }
       });
     }).catch(function (err) {
       console.error('Split failed:', err);
@@ -5576,8 +5644,8 @@
         if (tm !== teamFilter) return false;
       }
       if (q) {
-        if (typeof window.matchNameQuery === 'function') {
-          var matched = window.matchNameQuery(q, [r.name, r.team, r.role]);
+        if (window.CrewNameSearch && typeof window.CrewNameSearch.matchesText === 'function') {
+          var matched = window.CrewNameSearch.matchesText(q, [r.name, r.team, r.role]);
           if (!matched) return false;
         } else {
           var hay = ((r.name || '') + ' ' + (r.team || '') + ' ' + (r.role || '')).toLowerCase();
@@ -5601,6 +5669,9 @@
         teamSet[tm] = true;
       });
       var teams = Object.keys(teamSet);
+      if (_scheduleFilters.team && !teamSet[_scheduleFilters.team]) {
+        _scheduleFilters.team = '';
+      }
       var curTeam = _scheduleFilters.team || '';
       var html = '<option value="">' + esc(t('schedule.filter_all_teams')) + '</option>';
       teams.forEach(function (tm) {
@@ -5623,6 +5694,9 @@
       var projs = Object.keys(projMap).map(function (k) { return projMap[k]; }).sort(function (a, b) {
         return a.name.localeCompare(b.name);
       });
+      if (_scheduleFilters.projectId && !projMap[_scheduleFilters.projectId]) {
+        _scheduleFilters.projectId = '';
+      }
       var curProj = String(_scheduleFilters.projectId || '');
       var pHtml = '<option value="">' + esc(t('schedule.filter_all_projects')) + '</option>';
       projs.forEach(function (p) {
@@ -5965,6 +6039,10 @@
             }
             renderScheduleRowsOptimistic(rid);
             throw err;
+          }
+        }, {
+          remapIds: function (idMap) {
+            if (idMap[bid] != null) bid = idMap[bid];
           }
         });
       } catch (err) {
@@ -6315,25 +6393,32 @@
     var shortcutsBtn = document.getElementById('btn-schedule-shortcuts');
 
     if (searchInput) {
-      var composing = false;
       var searchTimer = null;
-      function applySearch() {
-        _scheduleFilters.query = searchInput.value || '';
+      function applySearch(val) {
+        _scheduleFilters.query = val || '';
         syncScheduleFilterChrome();
         if (typeof window.rerenderScheduleFromCache === 'function') {
           window.rerenderScheduleFromCache();
         }
       }
-      searchInput.addEventListener('compositionstart', function () { composing = true; });
-      searchInput.addEventListener('compositionend', function () {
-        composing = false;
-        applySearch();
-      });
-      searchInput.addEventListener('input', function () {
-        if (composing) return;
-        if (searchTimer) clearTimeout(searchTimer);
-        searchTimer = setTimeout(applySearch, 120);
-      });
+      if (window.CrewNameSearch && typeof window.CrewNameSearch.bindInput === 'function') {
+        window.CrewNameSearch.bindInput(searchInput, function (val) {
+          if (searchTimer) clearTimeout(searchTimer);
+          searchTimer = setTimeout(function () { applySearch(val); }, 90);
+        });
+      } else {
+        var composing = false;
+        searchInput.addEventListener('compositionstart', function () { composing = true; });
+        searchInput.addEventListener('compositionend', function () {
+          composing = false;
+          applySearch(searchInput.value);
+        });
+        searchInput.addEventListener('input', function () {
+          if (composing) return;
+          if (searchTimer) clearTimeout(searchTimer);
+          searchTimer = setTimeout(function () { applySearch(searchInput.value); }, 90);
+        });
+      }
     }
 
     if (searchClear) {

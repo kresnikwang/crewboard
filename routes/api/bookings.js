@@ -115,7 +115,7 @@ module.exports = function register(router, ctx) {
     let targetResource = null;
     if (rawTargetRid !== null) {
       targetResource = authz.getResourceInEnterprise(rawTargetRid, entId);
-      if (!targetResource) {
+      if (!targetResource || !targetResource.is_active) {
         return res.status(400).json({ error: L(req, 'common.resource_not_found') });
       }
       if (targetResource.is_archived) {
@@ -144,9 +144,6 @@ module.exports = function register(router, ctx) {
     const isReassign = rawTargetRid !== null && bookings.some((b) => b.resource_id !== rawTargetRid);
     if (dayDelta === 0 && !isReassign) {
       return res.status(400).json({ error: L(req, 'bookings.bad_day_delta') });
-    }
-    if (isReassign && !canEditBooking(req.user, { resource_id: rawTargetRid })) {
-      return res.status(403).json({ error: L(req, 'bookings.only_move_own') });
     }
 
     const planned = bookings.map((b) => ({

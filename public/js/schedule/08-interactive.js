@@ -61,8 +61,8 @@ function getFilteredResources(resources, days, bMap) {
       if (tm !== teamFilter) return false;
     }
     if (q) {
-      if (typeof window.matchNameQuery === 'function') {
-        var matched = window.matchNameQuery(q, [r.name, r.team, r.role]);
+      if (window.CrewNameSearch && typeof window.CrewNameSearch.matchesText === 'function') {
+        var matched = window.CrewNameSearch.matchesText(q, [r.name, r.team, r.role]);
         if (!matched) return false;
       } else {
         var hay = ((r.name || '') + ' ' + (r.team || '') + ' ' + (r.role || '')).toLowerCase();
@@ -86,6 +86,9 @@ function populateScheduleFilterOptions(resources, bookings) {
       teamSet[tm] = true;
     });
     var teams = Object.keys(teamSet);
+    if (_scheduleFilters.team && !teamSet[_scheduleFilters.team]) {
+      _scheduleFilters.team = '';
+    }
     var curTeam = _scheduleFilters.team || '';
     var html = '<option value="">' + esc(t('schedule.filter_all_teams')) + '</option>';
     teams.forEach(function (tm) {
@@ -108,6 +111,9 @@ function populateScheduleFilterOptions(resources, bookings) {
     var projs = Object.keys(projMap).map(function (k) { return projMap[k]; }).sort(function (a, b) {
       return a.name.localeCompare(b.name);
     });
+    if (_scheduleFilters.projectId && !projMap[_scheduleFilters.projectId]) {
+      _scheduleFilters.projectId = '';
+    }
     var curProj = String(_scheduleFilters.projectId || '');
     var pHtml = '<option value="">' + esc(t('schedule.filter_all_projects')) + '</option>';
     projs.forEach(function (p) {
@@ -450,6 +456,10 @@ var bookingContextMenu = (function () {
           }
           renderScheduleRowsOptimistic(rid);
           throw err;
+        }
+      }, {
+        remapIds: function (idMap) {
+          if (idMap[bid] != null) bid = idMap[bid];
         }
       });
     } catch (err) {
@@ -800,25 +810,32 @@ document.addEventListener('DOMContentLoaded', function () {
   var shortcutsBtn = document.getElementById('btn-schedule-shortcuts');
 
   if (searchInput) {
-    var composing = false;
     var searchTimer = null;
-    function applySearch() {
-      _scheduleFilters.query = searchInput.value || '';
+    function applySearch(val) {
+      _scheduleFilters.query = val || '';
       syncScheduleFilterChrome();
       if (typeof window.rerenderScheduleFromCache === 'function') {
         window.rerenderScheduleFromCache();
       }
     }
-    searchInput.addEventListener('compositionstart', function () { composing = true; });
-    searchInput.addEventListener('compositionend', function () {
-      composing = false;
-      applySearch();
-    });
-    searchInput.addEventListener('input', function () {
-      if (composing) return;
-      if (searchTimer) clearTimeout(searchTimer);
-      searchTimer = setTimeout(applySearch, 120);
-    });
+    if (window.CrewNameSearch && typeof window.CrewNameSearch.bindInput === 'function') {
+      window.CrewNameSearch.bindInput(searchInput, function (val) {
+        if (searchTimer) clearTimeout(searchTimer);
+        searchTimer = setTimeout(function () { applySearch(val); }, 90);
+      });
+    } else {
+      var composing = false;
+      searchInput.addEventListener('compositionstart', function () { composing = true; });
+      searchInput.addEventListener('compositionend', function () {
+        composing = false;
+        applySearch(searchInput.value);
+      });
+      searchInput.addEventListener('input', function () {
+        if (composing) return;
+        if (searchTimer) clearTimeout(searchTimer);
+        searchTimer = setTimeout(function () { applySearch(searchInput.value); }, 90);
+      });
+    }
   }
 
   if (searchClear) {

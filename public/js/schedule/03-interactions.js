@@ -87,6 +87,12 @@ function reconcileOptimisticExtend(rid, tempBookings, res, undoLabel) {
         renderScheduleRowsOptimistic(rid);
         throw err;
       }
+    }, {
+      remapIds: function (idMap) {
+        for (var i = 0; i < idsToUndo.length; i++) {
+          if (idMap[idsToUndo[i]] != null) idsToUndo[i] = idMap[idsToUndo[i]];
+        }
+      }
     });
   } else {
     toast(undoLabel, 'success');
@@ -825,10 +831,13 @@ function initMoveBooking(blockElement, booking, startEvent) {
 
     var targetDates = groupSegment.map(function (b) { return addDaysYmd(b.date, delta); });
     var excludeMap = copyMode ? null : movingIds;
+    var segScopeId = booking.project_scope_id != null ? booking.project_scope_id : null;
     var hasDup = targetDates.some(function (nd) {
       return _allBookings.some(function (other) {
+        var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
         return other.resource_id === targetRid &&
                other.project_id === booking.project_id &&
+               otherScopeId === segScopeId &&
                other.date === nd &&
                (!excludeMap || !excludeMap[other.id]);
       });
@@ -960,9 +969,12 @@ function initMoveBooking(blockElement, booking, startEvent) {
       var newIdx = oldIdx + appliedDelta;
       if (newIdx >= 0 && newIdx < dates.length) {
         var newDate = dates[newIdx];
+        var bScopeId = b.project_scope_id != null ? b.project_scope_id : null;
         var hasConflict = _allBookings.some(function (other) {
+          var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
           return other.resource_id === targetRid &&
                  other.project_id === b.project_id &&
+                 otherScopeId === bScopeId &&
                  other.date === newDate &&
                  (!excludeMap || !excludeMap[other.id]);
         });
@@ -1069,6 +1081,18 @@ function initMoveBooking(blockElement, booking, startEvent) {
             applyLocalMove(appliedDelta, targetRid);
             renderScheduleRowsOptimistic(affectedRids);
             throw err;
+          }
+        }, {
+          remapIds: function (idMap) {
+            for (var i = 0; i < moveIds.length; i++) {
+              var oldId = moveIds[i];
+              if (idMap[oldId] != null) {
+                var newId = idMap[oldId];
+                moveIds[i] = newId;
+                delete movingIds[oldId];
+                movingIds[newId] = true;
+              }
+            }
           }
         });
       })
