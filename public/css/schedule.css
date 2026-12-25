@@ -43,6 +43,8 @@
    Avoid cursor flicker: do not leave 2px gutters that expose the cell pointer. */
 .booking-cell { padding: 4px 2px; min-height: 56px; cursor: pointer; position: relative; user-select: none; overflow: visible; background: var(--surface); transition: background-color .12s var(--ease-out), box-shadow .12s var(--ease-out); }
 .booking-cell:hover { background: rgba(37, 99, 235, 0.045); box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.14); }
+/* Room for the day total, so it never sits on top of the last bar */
+.schedule-table td.booking-cell { padding-bottom: 16px; }
 /* When a bar is hovered/highlighted, whole cell uses grab so seams don't flash pointer */
 .booking-cell:has(.booking-block:hover),
 .booking-cell:has(.booking-block.hover-highlight),
@@ -81,6 +83,30 @@
   overflow: visible;
   position: relative;
 }
+
+/* === Bar lanes and labels (week + month) ===
+   A bar is one block per day. Its name is written once, in the first visible
+   day, and laid over the following days; it stays in view while scrolling. */
+.lane-spacer { height: 25px; margin-bottom: 3px; }
+.m-day-cell .lane-spacer { height: 18px; margin-bottom: 1px; }
+.booking-block.has-label,
+.m-booking.has-label { overflow: visible; z-index: 2; }
+.booking-block.has-label.hover-highlight,
+.m-booking.has-label.hover-highlight { z-index: 4; }
+.bar-label {
+  position: absolute; top: 0; bottom: 0; left: 0;
+  width: calc(var(--bar-days, 1) * 100%);
+  padding: 0 8px; display: flex; align-items: center;
+  /* the day underneath takes the pointer, so clicks and drags hit the right date */
+  pointer-events: none;
+}
+.m-booking .bar-label { padding: 0 4px; }
+.bar-label-text {
+  position: sticky; left: calc(var(--name-col, 190px) + 8px);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.month-table { --name-col: 220px; }
+.bar-label .booking-project { display: inline; max-width: none; }
 
 /* === Continuous booking bar (span) styles === */
 .booking-block.span-s {
@@ -677,20 +703,13 @@
 .month-table .m-day-row th.m-weekend { color: var(--text-tertiary); background: #F3F4F6; }
 .m-day-name { display: block; font-size: 11px; line-height: 1; margin-bottom: 2px; }
 .m-day-num { display: block; font-size: 14px; line-height: 1; }
-.m-week-label {
-  position: absolute; top: 2px; left: 2px; font-size: 11px; color: var(--text-tertiary);
-  font-weight: 500; letter-spacing: 0;
+.m-day-meta {
+  display: flex; justify-content: center; gap: 4px;
+  height: 12px; margin-bottom: 3px;
+  font-size: 10px; line-height: 12px; letter-spacing: 0; white-space: nowrap; text-transform: none;
 }
-
-/* Inline month label in month-view day header */
-.m-month-inline {
-  display: block;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text);
-  margin-bottom: 1px;
-  line-height: 1;
-}
+.m-month-label { font-weight: 700; color: var(--text); }
+.m-week-label { font-weight: 500; color: var(--text-tertiary); }
 
 /* Column widths for month-view tables (keeps header & body aligned) */
 .m-res-col { width: 220px; min-width: 220px; }
@@ -720,7 +739,7 @@
 
 /* Day cells in month view */
 .m-day-cell {
-  padding: 1px 0; vertical-align: top; height: 70px; position: relative; cursor: pointer;
+  padding: 1px 0 4px; vertical-align: top; height: 70px; position: relative; cursor: pointer;
   width: 60px; min-width: 60px; overflow: visible; background: var(--surface);
 }
 .m-day-cell { transition: background-color .12s var(--ease-out), box-shadow .12s var(--ease-out); }
@@ -761,15 +780,6 @@
 }
 .m-booking.moving { opacity: 0.4; cursor: grabbing; transform: scale(0.96); }
 .m-booking-hours { font-weight: 600; color: #374151; }
-.m-booking .booking-project {
-  display: inline-block;
-  vertical-align: middle;
-  max-width: calc(100% - 28px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* === Month view continuous bar (span) styles === */
 .m-booking.span-s {
   border-top-right-radius: 0; border-bottom-right-radius: 0;

@@ -316,46 +316,8 @@ window.splitBooking = function (id) {
     return;
   }
 
-  // Prefer shared span finder (same rules as render / drag)
-  var spanBookings = typeof findBookingSpanSegment === 'function'
-    ? findBookingSpanSegment(booking)
-    : null;
-
-  if (!spanBookings || spanBookings.length < 2) {
-    // Fallback walk (legacy) if segment finder unavailable
-    var resourceId = booking.resource_id;
-    var targetHours = parseFloat(booking.hours);
-    var targetTentative = !!booking.is_tentative;
-    var targetProject = booking.project_id;
-    var matchFn = function (b) {
-      return b.resource_id === resourceId &&
-             b.project_id === targetProject &&
-             parseFloat(b.hours) === targetHours &&
-             !!b.is_tentative === targetTentative;
-    };
-    var spanStart = new Date(booking.date);
-    while (true) {
-      var prevD = new Date(spanStart);
-      prevD.setDate(prevD.getDate() - 1);
-      var prevStr = fmt(prevD);
-      var prevBk = _allBookings.find(function (b) { return b.date === prevStr && matchFn(b); });
-      if (!prevBk) break;
-      if (prevBk.split_after === 1 || prevBk.split_after === true) break;
-      spanStart = prevD;
-    }
-    spanBookings = [];
-    var cur = new Date(spanStart);
-    while (true) {
-      var curStr = fmt(cur);
-      var curBk = _allBookings.find(function (b) { return b.date === curStr && matchFn(b); });
-      if (!curBk) break;
-      spanBookings.push(curBk);
-      if (curBk.split_after === 1 || curBk.split_after === true) break;
-      cur.setDate(cur.getDate() + 1);
-    }
-  }
-
-  if (!spanBookings || spanBookings.length < 2) {
+  var spanBookings = findBookingSpanSegment(booking);
+  if (spanBookings.length < 2) {
     toast(t('schedule.cannot_split'), 'info');
     return;
   }

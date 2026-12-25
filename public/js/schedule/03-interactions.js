@@ -1294,7 +1294,4 @@ function initDragSelection(container) {
 /* --------------------------------------------------
    MONTH VIEW — ResourceGuru-style multi-week grid
    -------------------------------------------------- */
-var DAY_SHORT = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-var MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 

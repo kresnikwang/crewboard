@@ -1672,6 +1672,7 @@ body.modal-open {
   .ts-input { font-size: 16px !important; min-height: 40px; }
   .ts-notes-btn { top: 8px; opacity: .85; }
   .res-table th:first-child { width: 180px !important; min-width: 180px; }
+  .schedule-table { --name-col: 132px; }
   .schedule-table th:first-child { width: 132px; min-width: 132px; }
   .schedule-table td:first-child { padding-left: 12px; padding-right: 8px; }
   .schedule-table .resource-cell { gap: 6px; }

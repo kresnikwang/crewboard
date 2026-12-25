@@ -16,11 +16,6 @@ function escAttr(str) {
     .replace(/>/g, '&gt;');
 }
 
-function truncate(str, maxLen) {
-  if (!str) return '';
-  return str.length > maxLen ? str.slice(0, maxLen) + '\u2026' : str;
-}
-
 /* ---- Live Floating Drag HUD Bubble ---- */
 var dragHud = (function () {
   var el = null;

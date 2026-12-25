@@ -28,11 +28,6 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
     var holiday = hMap[dateStr];
     if (holiday && holiday.type === 'holiday') cls.push('m-holiday');
     if (holiday && holiday.type === 'workday') cls.push('m-makeup');
-    var weekLabel = '';
-    if (idx % 7 === 0) {
-      var weekNum = getWeekNumber(d);
-      weekLabel = '<span class="m-week-label">W' + weekNum + '</span>';
-    }
     var holidayDot = '';
     if (holiday) {
       if (holiday.type === 'holiday') {
@@ -41,18 +36,19 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
         holidayDot = '<span class="m-makeup-dot" title="' + holiday.name + '"></span>';
       }
     }
-    /* Show month label inline when month changes */
-    var monthLabel = '';
-    var m = d.getMonth();
-    if (m !== prevMonth) {
-      monthLabel = '<span class="m-month-inline">' + MONTH_NAMES[m] + '</span>';
-      prevMonth = m;
+    /* Own line above the weekday: the month when it changes, the week number on Mondays */
+    var meta = '';
+    if (d.getMonth() !== prevMonth) {
+      meta += '<span class="m-month-label">' + shortMonth(d) + '</span>';
+      prevMonth = d.getMonth();
     }
-    var dayNum = '<span class="m-day-num">' + d.getDate() + '</span>';
-    headerRowHTML += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '" style="position:relative">' +
-      weekLabel +
-      '<span class="m-day-name">' + DAY_SHORT[d.getDay()] + '</span>' +
-      monthLabel + dayNum + holidayDot + '</th>';
+    if (idx % 7 === 0) {
+      meta += '<span class="m-week-label">' + t('schedule.week_short', { week: getWeekNumber(d) }) + '</span>';
+    }
+    headerRowHTML += '<th class="' + cls.join(' ') + '" data-date="' + dateStr + '">' +
+      '<span class="m-day-meta">' + meta + '</span>' +
+      '<span class="m-day-name">' + shortDay(d) + '</span>' +
+      '<span class="m-day-num">' + d.getDate() + '</span>' + holidayDot + '</th>';
   });
   headerRowHTML += '</tr>';
 
@@ -94,22 +90,6 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
   return html;
 }
 
-function buildMonthSpans(days) {
-  var spans = [];
-  var curMonth = -1, curYear = -1, curSpan = 0;
-  days.forEach(function (d) {
-    var m = d.getMonth(), y = d.getFullYear();
-    if (m === curMonth && y === curYear) {
-      curSpan++;
-    } else {
-      if (curSpan > 0) spans.push({ month: curMonth, year: curYear, span: curSpan });
-      curMonth = m; curYear = y; curSpan = 1;
-    }
-  });
-  if (curSpan > 0) spans.push({ month: curMonth, year: curYear, span: curSpan });
-  return spans;
-}
-
 function getWeekNumber(d) {
   var date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
   date.setUTCDate(date.getUTCDate() + 4 - (date.getUTCDay() || 7));
@@ -132,20 +112,14 @@ function buildMonthResourceRow(r, days, bMap, lMap, util) {
     '</div>' +
   '</div></td>';
 
-  // Detect spans for continuous bar rendering
-  var spanInfo = detectSpans(r.id, days, bMap);
+  var layout = layoutResourceBars(r.id, days, bMap, lMap);
   var canBookRow = typeof canBookForResource === 'function' ? canBookForResource(r.id) : true;
   var maxH = r.hours_per_day || 8;
 
   days.forEach(function (d) {
     var dateStr = fmt(d);
     var key = r.id + '_' + dateStr;
-    var dayBookings = (bMap[key] || []).slice().sort(function (a, b) {
-      // sortIdx = stable lane across the whole resource row (no mid-week crossing)
-      var idxA = (spanInfo[a.id] && spanInfo[a.id].sortIdx !== undefined) ? spanInfo[a.id].sortIdx : 999;
-      var idxB = (spanInfo[b.id] && spanInfo[b.id].sortIdx !== undefined) ? spanInfo[b.id].sortIdx : 999;
-      return idxA - idxB;
-    });
+    var dayBookings = bMap[key] || [];
     var dayLeave = lMap[key];
     var weekend = isWeekend(d);
 
@@ -172,39 +146,18 @@ function buildMonthResourceRow(r, days, bMap, lMap, util) {
     }
 
     /* Booking blocks */
-    dayBookings.forEach(function (b) {
+    html += buildLanesHTML(dayBookings, layout, !!dayLeave, function (b, bar) {
       var projColor = b.project_color || '#6366F1';
-      var bgColor = projColor + '30';
-      var syncCls = (b._optimistic || b.id < 0) ? ' booking-syncing' : '';
-
-      var si = spanInfo[b.id];
-      var spanCls = si && si.cls ? ' ' + si.cls : '';
-      var showText = si ? si.showText : true;
-      var hasBorderLeft = !si || si.cls === 'span-s' || !si.cls;
-      var borderStyle = hasBorderLeft ? 'border-left:2px solid ' + projColor + ';' : '';
-
-      html += '<div class="m-booking' + spanCls + syncCls + '" data-booking-id="' + b.id + '"' +
+      var isStart = !bar.cls || bar.cls === 'span-s';
+      var cls = 'm-booking' + (bar.cls ? ' ' + bar.cls : '') + (bar.labelDays ? ' has-label' : '') +
+        ((b._optimistic || b.id < 0) ? ' booking-syncing' : '');
+      return '<div class="' + cls + '" data-booking-id="' + b.id + '"' +
         ' data-project-id="' + b.project_id + '"' +
         ' data-resource-id="' + b.resource_id + '"' +
         ' data-date="' + b.date + '"' +
-        ' style="background:' + bgColor + ';' + borderStyle + '">';
-
-      if (hasBorderLeft) {
-        html += '<div class="resize-handle-left"></div>';
-      }
-      if (showText) {
-        var displayName = b.client_name || b.project_name;
-        var displayProj = displayName + (b.scope_name ? ' - ' + b.scope_name : '');
-        html += '<span class="m-booking-hours">' + b.hours + 'h</span> ' +
-          '<span class="booking-project">' + esc(truncate(displayProj, 18)) + '</span>';
-      }
-      if (!si || si.cls === 'span-e' || !si.cls) {
-        html += '<div class="resize-handle"></div>';
-      }
-      if (si && (si.cls === 'span-s' || si.cls === 'span-m')) {
-        html += '<div class="split-handle" data-booking-id="' + b.id + '" title="' + escAttr(t('schedule.split_booking')) + '"></div>';
-      }
-      html += '</div>';
+        ' style="background:' + projColor + '30;' + (isStart ? 'border-left:2px solid ' + projColor + ';' : '') + '">' +
+        buildBarLabelHTML(b, bar) + buildBarHandlesHTML(b, bar) +
+      '</div>';
     });
 
     /* Daily load bar — red is reserved for more hours than the person has */

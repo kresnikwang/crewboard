@@ -390,6 +390,7 @@ function weekDates(monday) {
 }
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAY_NAMES_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
 function shortDay(date) {
@@ -404,6 +405,12 @@ function shortDay(date) {
   return DAY_NAMES[date.getDay()];
 }
 
+/** Jan / 1月, in the current language. */
+function shortMonth(date) {
+  var isEn = typeof getLang === 'function' && getLang() === 'en';
+  return isEn ? MONTH_NAMES[date.getMonth()] : (date.getMonth() + 1) + t('common.month');
+}
+
 function fmtDate(date) {
   const m = date.getMonth() + 1;
   const d = date.getDate();
@@ -412,8 +419,8 @@ function fmtDate(date) {
 
 /**
  * Language-aware date range label for page headers.
- * zh: 7月20日 - 26日 / 6月29日 - 7月5日 / 2026年12月28日 - 2027年1月3日
- * en: Jul 20 - 26   / Jun 29 - Jul 5   / Dec 28, 2026 - Jan 3, 2027
+ * zh: 7月20日 - 26日 / 6月29日 - 7月5日 / 2027年1月4日 - 10日 / 2026年12月28日 - 2027年1月3日
+ * en: Jul 20 - 26   / Jun 29 - Jul 5   / Jan 4 - 10, 2027   / Dec 28, 2026 - Jan 3, 2027
  */
 function fmtRange(s, e) {
   var sMonth = s.getMonth() + 1, eMonth = e.getMonth() + 1;
@@ -422,20 +429,16 @@ function fmtRange(s, e) {
   var showYear = (sYear !== currentYear || eYear !== currentYear);
   var isEn = typeof getLang === 'function' && getLang() === 'en';
   if (isEn) {
-    var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    var a = MON[sMonth - 1] + ' ' + s.getDate();
-    var b = (sMonth !== eMonth ? MON[eMonth - 1] + ' ' : '') + e.getDate();
-    if (showYear) {
-      return a + ', ' + sYear + ' - ' + (sMonth !== eMonth ? MON[eMonth - 1] + ' ' : '') + e.getDate() + ', ' + eYear;
-    }
+    var a = shortMonth(s) + ' ' + s.getDate();
+    var b = (sMonth !== eMonth || sYear !== eYear ? shortMonth(e) + ' ' : '') + e.getDate();
+    if (sYear !== eYear) return a + ', ' + sYear + ' - ' + b + ', ' + eYear;
+    if (showYear) return a + ' - ' + b + ', ' + eYear;
     return a + ' - ' + b;
   }
-  if (showYear) {
-    return sYear + t('common.year') + sMonth + t('common.month') + s.getDate() + t('common.day') + ' - ' + eYear + t('common.year') + eMonth + t('common.month') + e.getDate() + t('common.day');
-  } else if (sMonth !== eMonth) {
-    return sMonth + t('common.month') + s.getDate() + t('common.day') + ' - ' + eMonth + t('common.month') + e.getDate() + t('common.day');
-  }
-  return sMonth + t('common.month') + s.getDate() + t('common.day') + ' - ' + e.getDate() + t('common.day');
+  var from = (showYear ? sYear + t('common.year') : '') + shortMonth(s) + s.getDate() + t('common.day');
+  var to = (sYear !== eYear ? eYear + t('common.year') : '') +
+    (sMonth !== eMonth || sYear !== eYear ? shortMonth(e) : '') + e.getDate() + t('common.day');
+  return from + ' - ' + to;
 }
 
 function isToday(date) {
@@ -453,6 +456,7 @@ window.fmt = fmt;
 window.addDays = addDays;
 window.weekDates = weekDates;
 window.shortDay = shortDay;
+window.shortMonth = shortMonth;
 window.fmtDate = fmtDate;
 window.fmtRange = fmtRange;
 window.isToday = isToday;
