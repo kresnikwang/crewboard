@@ -2,7 +2,8 @@
 /**
  * update-holidays.js
  * Fetch Chinese public holiday data for next year from timor.tech API
- * and regenerate db/holidays.js
+ * and update the dates in db/holidays.js. Commit the result: deploy.sh stashes
+ * uncommitted changes on the server.
  *
  * Usage:  node scripts/update-holidays.js [year]
  * If year is omitted, fetches next year's data.
@@ -65,54 +66,28 @@ async function fetchYear(year) {
   return entries;
 }
 
-/* ---- Generate holidays.js file content ---- */
-function generateFile(allEntries) {
-  let code = '// 中国法定节假日数据 (auto-generated)\n';
-  code += '// Last updated: ' + new Date().toISOString().slice(0, 10) + '\n';
-  code += '// type: \'holiday\' = 放假, \'workday\' = 调休上班\n\n';
-  code += 'const holidays = {\n';
+/* ---- Put new dates into holidays.js, leaving its code as it is ---- */
+const DATA_BLOCK = /const holidays = \{[\s\S]*?\n\};/;
 
-  const sortedDates = Object.keys(allEntries).sort();
+function renderFile(source, allEntries) {
+  if (!DATA_BLOCK.test(source)) throw new Error('No holiday data block found in ' + HOLIDAYS_FILE);
+
+  let block = 'const holidays = {\n';
   let currentYear = '';
-
-  sortedDates.forEach((dateStr) => {
+  Object.keys(allEntries).sort().forEach((dateStr) => {
     const year = dateStr.slice(0, 4);
     if (year !== currentYear) {
       currentYear = year;
-      code += `\n  // ===== ${year} =====\n`;
+      block += `\n  // ===== ${year} =====\n`;
     }
     const e = allEntries[dateStr];
-    code += `  '${dateStr}': { name: '${e.name}', type: '${e.type}' },\n`;
+    block += `  '${dateStr}': { name: '${e.name}', type: '${e.type}' },\n`;
   });
+  block += '};';
 
-  code += '};\n\n';
-  code += `function getHoliday(dateStr) {
-  return holidays[dateStr] || null;
-}
-
-function isHoliday(dateStr) {
-  const h = holidays[dateStr];
-  return h && h.type === 'holiday';
-}
-
-function isMakeupWorkday(dateStr) {
-  const h = holidays[dateStr];
-  return h && h.type === 'workday';
-}
-
-// Check if a date is a working day (considering holidays and makeup workdays)
-function isWorkingDay(dateStr) {
-  const h = holidays[dateStr];
-  if (h) return h.type === 'workday';
-  const d = new Date(dateStr);
-  const day = d.getDay();
-  return day !== 0 && day !== 6;
-}
-
-module.exports = { holidays, getHoliday, isHoliday, isMakeupWorkday, isWorkingDay };
-`;
-
-  return code;
+  return source
+    .replace(/^\/\/ Last updated: .*$/m, () => '// Last updated: ' + new Date().toISOString().slice(0, 10))
+    .replace(DATA_BLOCK, () => block);
 }
 
 /* ---- Main ---- */
@@ -153,13 +128,17 @@ async function main() {
     process.exit(1);
   }
 
-  const content = generateFile(allEntries);
+  const content = renderFile(fs.readFileSync(HOLIDAYS_FILE, 'utf8'), allEntries);
   fs.writeFileSync(HOLIDAYS_FILE, content, 'utf8');
   console.log(`\nWrote ${Object.keys(allEntries).length} entries to ${HOLIDAYS_FILE}`);
   console.log('Done.');
 }
 
-main().catch((err) => {
-  console.error('Fatal:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('Fatal:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { renderFile };
