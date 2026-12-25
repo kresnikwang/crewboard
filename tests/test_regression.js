@@ -10,6 +10,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const Module = require('module');
 
 const TS = Date.now();
 const TMP_DIR = path.join(__dirname, '.tmp');
@@ -321,6 +322,18 @@ async function main() {
       resource_id: rid, project_id: pid, date: '2031-06-10', hours: 8,
     }, adminToken);
     assert('无冲突排程仍 200（无需 force）', free.status === 200, JSON.stringify(free.body));
+
+    // the yearly holiday job replaces the dates only: reports need the functions beside them
+    const holidaysFile = path.join(__dirname, '..', 'db', 'holidays.js');
+    const source = fs.readFileSync(holidaysFile, 'utf8');
+    const { renderFile } = require('../scripts/update-holidays');
+    const updated = new Module(holidaysFile);
+    updated.filename = holidaysFile;
+    updated._compile(renderFile(source, { '2032-01-01': { name: '元旦', type: 'holiday' }, '2032-01-03': { name: '元旦后补班调休', type: 'workday' } }), holidaysFile);
+    assert('更新节假日后保留全部函数', Object.keys(updated.exports).join() === Object.keys(require(holidaysFile)).join());
+    assert('更新节假日后按新日期计算工作日', updated.exports.countWorkingDays('2032-01-01', '2032-01-05') === 3);
+    assert('相同日期重新生成内容不变', renderFile(source, require(holidaysFile).holidays).replace(/Last updated: .*/, '') === source.replace(/Last updated: .*/, ''));
+    assert('已包含 2027 年节假日', require(holidaysFile).isHoliday('2027-01-01') && !require(holidaysFile).isWorkingDay('2027-02-08'));
 
   } catch (err) {
     console.error('\nRunner error:', err);
