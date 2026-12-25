@@ -54,11 +54,11 @@ test.describe('排程网格展示', () => {
 
     const available = page.locator('.sched-cap-pill[data-cap="available"]');
     await available.click();
-    await expect(row(page, busy)).toHaveCount(1); // Saturday is still open
+    await expect(row(page, busy)).toBeVisible(); // Saturday is still open
     await book(page, busy, '2026-10-10', 8);
     await openWeek(page, '2026-10-05');
-    await expect(row(page, busy)).toHaveCount(0); // free holidays do not count as open days
-    await expect(row(page, free)).toHaveCount(1);
+    await expect(row(page, busy)).toBeHidden(); // free holidays do not count as open days
+    await expect(row(page, free)).toBeVisible();
   });
 
   test('月视图只有超出工时才标红，利用率条等长', async ({ page }) => {

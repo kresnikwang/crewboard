@@ -508,7 +508,7 @@ test.describe('Schedule UI', () => {
       const schedSearch = page.locator('#schedule-filter-search');
       await schedSearch.fill('gaipaimubiao');
       await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`).first()).toBeVisible();
-      await expect(page.locator(`.booking-cell[data-resource="${state.resourceId}"]`)).toHaveCount(0);
+      await expect(page.locator(`.booking-cell[data-resource="${state.resourceId}"]`).first()).toBeHidden();
       await page.locator('#schedule-search-clear').click();
       await expect(page.locator(`.booking-cell[data-resource="${state.resourceId}"]`).first()).toBeVisible();
 
@@ -540,7 +540,7 @@ test.describe('Schedule UI', () => {
       const teamRow = page.locator('tr.team-divider[data-team="交互测试组"]');
       await expect(teamRow).toBeVisible();
       await teamRow.click();
-      await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`)).toHaveCount(0);
+      await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`).first()).toBeHidden();
       await page.locator('tr.team-divider[data-team="交互测试组"]').click();
       await expect(page.locator(`.booking-cell[data-resource="${targetResId}"]`).first()).toBeVisible();
     } finally {

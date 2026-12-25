@@ -53,7 +53,7 @@ module.exports = require('./api/index');
 | `public/index.html` | SPA 壳、页面容器、脚本和样式加载 | 保留 `__VERSION__` 占位符 |
 | `public/js/core.js` | API 请求、Auth、SSE、全局页面基础能力 | 其他模块依赖它 |
 | `public/js/i18n.js` | 中英文文案和语言切换 | 修改文案优先改源码 |
-| `public/js/schedule/*.js` | 排班页面按功能拆分的源码 | 按数字前缀的顺序合并 |
+| `public/js/schedule/*.js` | 排班页面按功能拆分的源码 | 按数字前缀的顺序合并；条形布局在 `02-load-render.js` 的 `layoutResourceBars`，键盘/触屏操作在 `09-keyboard-touch.js`。筛选和折叠只隐藏行，不重建网格 |
 | `public/js/schedule.js` | 排班源码合并后的 IIFE | 运行 `npm run bundle:schedule` 生成，不直接编辑 |
 | `public/js/{timesheets,reports,manage,enterprise}.js` | 对应业务页面 | 修改后由构建命令压缩 |
 | `public/js/dist/*.min.js` | 浏览器实际加载的压缩 JS | 由 `npm run build` 或部署脚本生成 |

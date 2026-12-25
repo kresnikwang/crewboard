@@ -698,6 +698,85 @@ function initResizeBookingLeft(blockElement, booking, startEvent) {
   document.addEventListener('keydown',   handleKeyDown);
 }
 
+/** Target dates where this person already has the same project and scope. */
+function findDuplicateDates(segment, delta, targetRid, ignoreIds) {
+  return segment.map(function (b) {
+    var date = addDaysYmd(b.date, delta);
+    var taken = _allBookings.some(function (other) {
+      return other.resource_id === targetRid && other.date === date &&
+        other.project_id === b.project_id &&
+        (other.project_scope_id || null) === (b.project_scope_id || null) &&
+        ignoreIds.indexOf(other.id) < 0;
+    });
+    return taken ? date : null;
+  }).filter(Boolean);
+}
+
+/**
+ * Move a bar by `delta` days and/or to another person: show it at once, save, and
+ * offer undo. Dragging and "Move to…" both end here. Returns false if it can't go there.
+ */
+function moveBookings(segment, delta, targetRid) {
+  var moveIds = segment.map(function (b) { return b.id; });
+  var duplicates = findDuplicateDates(segment, delta, targetRid, moveIds);
+  if (duplicates.length) {
+    toast(t('schedule.move_conflict') + ': ' + duplicates.slice(0, 3).join(', '), 'error');
+    return false;
+  }
+  var origRid = segment[0].resource_id;
+  var isReassign = targetRid !== origRid;
+  var affectedRids = isReassign ? [origRid, targetRid] : [origRid];
+  var origDates = Object.create(null);
+  segment.forEach(function (b) { origDates[b.id] = b.date; });
+
+  function placeLocally(byDays, rid, highlight) {
+    _allBookings.forEach(function (b) {
+      if (!origDates[b.id]) return;
+      b.date = addDaysYmd(origDates[b.id], byDays);
+      b.resource_id = rid;
+    });
+    renderScheduleRowsOptimistic(affectedRids, highlight ? { highlightIds: moveIds } : null);
+  }
+  /** After changing weeks the moved bookings may not be loaded here: fetch them. */
+  function settle() {
+    invalidateScheduleApiCaches();
+    if (!moveIds.every(function (id) { return _bookingById[id]; })) reloadAfterMutation(affectedRids);
+  }
+
+  placeLocally(delta, targetRid, true);
+  var body = { ids: moveIds, day_delta: delta };
+  if (isReassign) body.target_resource_id = targetRid;
+  (window.apiBookingWithConflictConfirm || api)('/api/bookings/shift', { method: 'POST', body: body })
+    .then(function () {
+      settle();
+      var targetName = getResourceName(targetRid);
+      var label = isReassign && targetName
+        ? t('schedule.reassigned_to', { name: targetName })
+        : t('schedule.moved_days', { days: Math.abs(delta) });
+      pushScheduleUndo(label, async function () {
+        var expected = {};
+        moveIds.forEach(function (id) {
+          expected[id] = { date: addDaysYmd(origDates[id], delta), resource_id: targetRid };
+        });
+        var undoBody = { ids: moveIds, day_delta: -delta, force: true, expected: expected };
+        if (isReassign) undoBody.target_resource_id = origRid;
+        placeLocally(0, origRid, true);
+        try {
+          await api('/api/bookings/shift', { method: 'POST', body: undoBody });
+          settle();
+        } catch (err) {
+          placeLocally(delta, targetRid);
+          throw err;
+        }
+      });
+    })
+    .catch(function (err) {
+      placeLocally(0, origRid);
+      toast(t('schedule.move_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
+    });
+  return true;
+}
+
 /* --------------------------------------------------
    Move / Reassign / Alt-Copy booking (drag across dates & people)
    -------------------------------------------------- */
@@ -826,17 +905,7 @@ function initMoveBooking(blockElement, booking, startEvent) {
 
     var targetDates = groupSegment.map(function (b) { return addDaysYmd(b.date, delta); });
     var excludeMap = copyMode ? null : movingIds;
-    var segScopeId = booking.project_scope_id != null ? booking.project_scope_id : null;
-    var hasDup = targetDates.some(function (nd) {
-      return _allBookings.some(function (other) {
-        var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
-        return other.resource_id === targetRid &&
-               other.project_id === booking.project_id &&
-               otherScopeId === segScopeId &&
-               other.date === nd &&
-               (!excludeMap || !excludeMap[other.id]);
-      });
-    });
+    var hasDup = findDuplicateDates(groupSegment, delta, targetRid, copyMode ? [] : groupSegment.map(function (b) { return b.id; })).length > 0;
 
     var risk = analyzeDatesRisk(targetRid, targetDates, booking.hours, excludeMap);
     var tone = copyMode ? 'create' : 'move';
@@ -957,32 +1026,12 @@ function initMoveBooking(blockElement, booking, startEvent) {
       return;
     }
 
-    var excludeMap = copyMode ? null : movingIds;
-    var conflictDates = [];
-    groupSegment.forEach(function (b) {
-      var oldIdx = dates.indexOf(b.date);
-      var newIdx = oldIdx + appliedDelta;
-      if (newIdx >= 0 && newIdx < dates.length) {
-        var newDate = dates[newIdx];
-        var bScopeId = b.project_scope_id != null ? b.project_scope_id : null;
-        var hasConflict = _allBookings.some(function (other) {
-          var otherScopeId = other.project_scope_id != null ? other.project_scope_id : null;
-          return other.resource_id === targetRid &&
-                 other.project_id === b.project_id &&
-                 otherScopeId === bScopeId &&
-                 other.date === newDate &&
-                 (!excludeMap || !excludeMap[other.id]);
-        });
-        if (hasConflict) conflictDates.push(newDate);
-      }
-    });
-
-    if (conflictDates.length > 0) {
-      toast(t('schedule.move_conflict') + ': ' + conflictDates.slice(0, 3).join(', '), 'error');
-      return;
-    }
-
     if (copyMode) {
+      var copyDuplicates = findDuplicateDates(groupSegment, appliedDelta, targetRid, []);
+      if (copyDuplicates.length) {
+        toast(t('schedule.move_conflict') + ': ' + copyDuplicates.slice(0, 3).join(', '), 'error');
+        return;
+      }
       // ── Alt+Drag Duplicate: create clones on (targetRid, shifted dates) ──
       var copyStart = addDaysYmd(groupSegment[0].date, appliedDelta);
       var copyEnd = addDaysYmd(groupSegment[groupSegment.length - 1].date, appliedDelta);
@@ -1022,72 +1071,7 @@ function initMoveBooking(blockElement, booking, startEvent) {
       return;
     }
 
-    // ── Move / Reassign ──
-    var moveIds = groupSegment.map(function (b) { return b.id; });
-    var affectedRids = isReassign ? [origRid, targetRid] : [origRid];
-    var origSnapshots = Object.create(null);
-    groupSegment.forEach(function (b) {
-      origSnapshots[b.id] = { date: b.date, resource_id: b.resource_id };
-    });
-
-    function applyLocalMove(delta, toRid) {
-      _allBookings.forEach(function (b) {
-        if (movingIds[b.id]) {
-          if (delta !== 0) b.date = addDaysYmd(b.date, delta);
-          b.resource_id = toRid;
-        }
-      });
-    }
-
-    function rollbackLocalMove() {
-      _allBookings.forEach(function (b) {
-        if (origSnapshots[b.id]) {
-          b.date = origSnapshots[b.id].date;
-          b.resource_id = origSnapshots[b.id].resource_id;
-        }
-      });
-    }
-
-    applyLocalMove(appliedDelta, targetRid);
-    renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
-
-    var shiftBody = { ids: moveIds, day_delta: appliedDelta };
-    if (isReassign) shiftBody.target_resource_id = targetRid;
-
-    (window.apiBookingWithConflictConfirm || api)('/api/bookings/shift', {
-      method: 'POST',
-      body: shiftBody
-    })
-      .then(function () {
-        invalidateScheduleApiCaches();
-        var targetName = getResourceName(targetRid);
-        var label = isReassign && targetName
-          ? t('schedule.reassigned_to', { name: targetName })
-          : t('schedule.moved_days', { days: Math.abs(appliedDelta) });
-        pushScheduleUndo(label, async function () {
-          applyLocalMove(-appliedDelta, origRid);
-          renderScheduleRowsOptimistic(affectedRids, { highlightIds: moveIds });
-          var expected = {};
-          moveIds.forEach(function (id) {
-            expected[id] = { date: addDaysYmd(origSnapshots[id].date, appliedDelta), resource_id: targetRid };
-          });
-          var undoBody = { ids: moveIds, day_delta: -appliedDelta, force: true, expected: expected };
-          if (isReassign) undoBody.target_resource_id = origRid;
-          try {
-            await api('/api/bookings/shift', { method: 'POST', body: undoBody });
-            invalidateScheduleApiCaches();
-          } catch (err) {
-            applyLocalMove(appliedDelta, targetRid);
-            renderScheduleRowsOptimistic(affectedRids);
-            throw err;
-          }
-        });
-      })
-      .catch(function (err) {
-        rollbackLocalMove();
-        renderScheduleRowsOptimistic(affectedRids);
-        toast(t('schedule.move_failed') + (err && err.message ? ': ' + err.message : ''), 'error');
-      });
+    moveBookings(groupSegment, appliedDelta, targetRid);
   }
 
   // 6. Cleanup

@@ -769,8 +769,11 @@ var _triggerElement = null; // 记录触发弹窗的元素，关闭时恢复，�
 
 function _restoreFocus() {
   if (_triggerElement && typeof _triggerElement.focus === 'function') {
+    // Saving redraws the schedule row the dialog was opened from: use its replacement
+    var target = _triggerElement.isConnected ? _triggerElement
+      : document.querySelector('[role="grid"] [tabindex="0"]');
     try {
-      _triggerElement.focus();
+      if (target) target.focus();
     } catch (e) {}
     _triggerElement = null;
   } else {
@@ -840,8 +843,7 @@ window.closeModal = function closeModal() {
   if (instance) {
     // While opening, hide() would be ignored: 'shown.bs.modal' closes it instead.
     if (_modalPhase !== 'opening') {
-      instance.hide(); // releases the focus trap first
-      _restoreFocus();
+      instance.hide();
     }
   } else {
     var overlay = document.getElementById('modal-overlay');
@@ -875,6 +877,9 @@ document.addEventListener('DOMContentLoaded', function() {
     el.addEventListener('hide.bs.modal', function() {
       _modalPhase = 'closing';
       _modalWanted = false; // also reached through Esc, backdrop and the × button
+      // Give focus back once Bootstrap lets go of it, not after the fade-out:
+      // keys pressed in between would go to the page instead
+      setTimeout(_restoreFocus);
     });
     el.addEventListener('hidden.bs.modal', function() {
       _modalPhase = 'closed';

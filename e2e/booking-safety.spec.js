@@ -62,9 +62,11 @@ test.describe('排程数据安全', () => {
     await page.locator('#bk-date-start').fill(week[0]);
     await page.locator('#bk-date-end').fill(week[2]);
     const saveAndAnswer = async (answer) => {
-      const dialog = page.waitForEvent('dialog');
-      await page.locator('#modal-footer .btn-primary').click();
-      await (await dialog)[answer]();
+      // Answer while the click is still pending: an open dialog blocks it
+      await Promise.all([
+        page.waitForEvent('dialog').then((dialog) => dialog[answer]()),
+        page.locator('#modal-footer .btn-primary').click(),
+      ]);
     };
     await saveAndAnswer('dismiss');
     await expect(page.locator('#bk-date-end')).toBeVisible();

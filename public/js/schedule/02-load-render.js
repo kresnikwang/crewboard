@@ -1,5 +1,7 @@
 /* schedule/02-load-render.js — part of schedule module (bundled into schedule.js) */
 var _lastHolidaysMap = {};
+/** Latest utilization per person. Row redraws keep it current, so filtering never recounts. */
+var _utilById = Object.create(null);
 
 /** Same rule as Reports: public holidays are off, make-up weekends are working days. */
 function isScheduleWorkday(d) {
@@ -8,11 +10,11 @@ function isScheduleWorkday(d) {
 }
 
 /** Booked ÷ capacity over the whole team, as in Reports (not a mean of percentages). */
-function teamUtilizationPct(members, utilById) {
+function teamUtilizationPct(members) {
   var booked = 0;
   var capacity = 0;
   members.forEach(function (m) {
-    var util = utilById && utilById[m.id];
+    var util = _utilById[m.id];
     if (!util) return;
     booked += util.booked;
     capacity += util.capacity;
@@ -43,68 +45,65 @@ function getCurrentViewDays() {
   return weekDates(start);
 }
 
-function renderCurrentScheduleGrid(days, resources, bookings, leave, hMap, opts) {
-  opts = opts || {};
-  var isMonth = state.scheduleView === 'month';
-
-  var bMap = {};
+/** Bookings grouped by "resourceId_date", the key every row builder uses. */
+function groupBookingsByCell(bookings) {
+  var map = {};
   bookings.forEach(function (b) {
     var key = b.resource_id + '_' + b.date;
-    if (!bMap[key]) bMap[key] = [];
-    bMap[key].push(b);
+    (map[key] = map[key] || []).push(b);
   });
+  return map;
+}
 
-  var lMap = {};
-  leave.forEach(function (l) {
-    var key = l.resource_id + '_' + l.date;
-    lMap[key] = l;
-  });
+function mapLeaveByCell(leave) {
+  var map = {};
+  leave.forEach(function (l) { map[l.resource_id + '_' + l.date] = l; });
+  return map;
+}
 
-  var filterRes = typeof getFilteredResources === 'function'
-    ? getFilteredResources(resources, days, bMap)
-    : { resources: resources, utilById: Object.create(null) };
-  var visibleResources = filterRes.resources;
-  var utilById = filterRes.utilById;
+function teamNameOf(resource) {
+  return resource.team || t('manage.ungrouped');
+}
 
-  var teams = {};
-  visibleResources.forEach(function (r) {
-    var tm = r.team || t('manage.ungrouped');
-    if (!teams[tm]) teams[tm] = [];
-    teams[tm].push(r);
-  });
-
-  var html;
-  if (visibleResources.length === 0 && (resources || []).length > 0) {
-    html = '<div class="sched-empty-state">' +
-      '<p>' + esc(t('schedule.no_filter_match')) + '</p>' +
-      '<button type="button" class="btn btn-outline btn-sm sched-empty-reset">' + esc(t('schedule.filter_clear')) + '</button>' +
-    '</div>';
-  } else if (isMonth) {
-    html = buildMonthView(days, teams, bMap, lMap, hMap, visibleResources, utilById);
-  } else {
-    html = buildHeaderHTML(days, hMap);
-    html += buildBodyHTML(days, teams, bMap, lMap, utilById);
-    html += '</tbody></table>';
-  }
-
+/** Draw every person once. Filters and collapsed teams then only hide rows. */
+function renderCurrentScheduleGrid(days, resources, bookings, leave, hMap, opts) {
+  opts = opts || {};
   var grid = document.getElementById('schedule-grid');
   if (!grid) return;
+  var isMonth = state.scheduleView === 'month';
+  var bMap = groupBookingsByCell(bookings);
+  var lMap = mapLeaveByCell(leave);
+
+  _utilById = Object.create(null);
+  var teams = {};
+  (resources || []).forEach(function (r) {
+    _utilById[r.id] = computeResourceUtilization(r, days, bMap);
+    var tm = teamNameOf(r);
+    (teams[tm] = teams[tm] || []).push(r);
+  });
+
+  var html = isMonth
+    ? buildMonthView(days, teams, bMap, lMap, hMap)
+    : buildHeaderHTML(days, hMap) + buildBodyHTML(days, teams, bMap, lMap) + '</tbody></table>';
+  html += '<div class="sched-empty-state" hidden>' +
+    '<p>' + esc(t('schedule.no_filter_match')) + '</p>' +
+    '<button type="button" class="btn btn-outline btn-sm sched-empty-reset">' + esc(t('schedule.filter_clear')) + '</button>' +
+  '</div>';
 
   var prevScrollTop = grid.scrollTop || 0;
   var prevScrollLeft = grid.scrollLeft || 0;
   var monthScrollEl = grid.querySelector('.month-scroll');
   var prevMonthTop = monthScrollEl ? monthScrollEl.scrollTop : 0;
   var prevMonthLeft = monthScrollEl ? monthScrollEl.scrollLeft : 0;
+  var hadFocus = grid.contains(document.activeElement);
 
   grid.innerHTML = html;
   grid.style.overflow = isMonth ? 'hidden' : '';
-
-  if (typeof applyProjectSpotlight === 'function') {
-    applyProjectSpotlight();
-  }
+  applyProjectSpotlight();
+  applyScheduleFilters();
+  syncGridTabStop(hadFocus);
 
   requestAnimationFrame(function () {
-    if (!grid) return;
     if (isMonth) {
       var ms = grid.querySelector('.month-scroll');
       if (ms) {
@@ -121,21 +120,39 @@ function renderCurrentScheduleGrid(days, resources, bookings, leave, hMap, opts)
         grid._mobileTodayView = opts.viewKey;
       }
     }
+    if (hadFocus && grid.contains(document.activeElement)) {
+      document.activeElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
   });
 }
 
-window.rerenderScheduleFromCache = function rerenderScheduleFromCache() {
-  if (state.currentPage !== 'schedule') return;
+/**
+ * Redraw some people's rows from `_allBookings` / `_allLeave`.
+ * Returns false when one of them has no row (new or removed person).
+ */
+function patchScheduleRows(resourceIds) {
+  var grid = document.getElementById('schedule-grid');
   var days = getCurrentViewDays();
-  renderCurrentScheduleGrid(
-    days,
-    state.resources || [],
-    _allBookings || [],
-    _allLeave || [],
-    _lastHolidaysMap || {},
-    { changedView: false, viewKey: _renderedScheduleKey }
-  );
-};
+  var bMap = groupBookingsByCell(_allBookings);
+  var lMap = mapLeaveByCell(_allLeave);
+  var buildRow = state.scheduleView === 'month' ? buildMonthResourceRow : buildResourceRow;
+  var hadFocus = grid.contains(document.activeElement);
+  var complete = true;
+  resourceIds.forEach(function (rid) {
+    var r = getResourceObj(rid);
+    var tr = grid.querySelector('tr[data-rid="' + rid + '"]');
+    if (!r || !tr) {
+      complete = false;
+      return;
+    }
+    _utilById[rid] = computeResourceUtilization(r, days, bMap);
+    tr.outerHTML = buildRow(r, days, bMap, lMap, _utilById[rid]);
+  });
+  syncScheduleRows();
+  applyProjectSpotlight();
+  syncGridTabStop(hadFocus && !grid.contains(document.activeElement));
+  return complete;
+}
 
 window.loadSchedule = async function loadSchedule() {
   if (loadSchedule._isLoading) return;
@@ -147,17 +164,7 @@ window.loadSchedule = async function loadSchedule() {
   if (state.currentPage === 'schedule') window.syncPageUrl(true);
 
   var isMonth = state.scheduleView === 'month';
-  var days;
-  if (isMonth) {
-    days = [];
-    for (var w = 0; w < MONTH_WEEKS; w++) {
-      for (var d = 0; d < 7; d++) {
-        days.push(addDays(state.scheduleWeekStart, w * 7 + d));
-      }
-    }
-  } else {
-    days = weekDates(state.scheduleWeekStart);
-  }
+  var days = getCurrentViewDays();
 
   var startStr = fmt(days[0]);
   var endStr   = fmt(days[days.length - 1]);
@@ -262,16 +269,7 @@ window.refreshScheduleRows = async function refreshScheduleRows(resourceIds) {
   if (!state.scheduleWeekStart) {
     state.scheduleWeekStart = getMonday(new Date());
   }
-  var isMonth = state.scheduleView === 'month';
-  var days;
-  if (isMonth) {
-    days = [];
-    for (var w = 0; w < MONTH_WEEKS; w++) {
-      for (var d = 0; d < 7; d++) days.push(addDays(state.scheduleWeekStart, w * 7 + d));
-    }
-  } else {
-    days = weekDates(state.scheduleWeekStart);
-  }
+  var days = getCurrentViewDays();
   var startStr = fmt(days[0]);
   var endStr = fmt(days[days.length - 1]);
   var url = '/api/schedule-data?start=' + startStr + '&end=' + endStr;
@@ -306,46 +304,10 @@ window.refreshScheduleRows = async function refreshScheduleRows(resourceIds) {
   // The cache contains a complete view, never just the refreshed subset.
   if (window.apiCache) window.apiCache.set(url, { resources: resources, bookings: bookings, leave: leave, holidays: holidays });
 
-  var bMap = {};
-  bookings.forEach(function (b) {
-    var key = b.resource_id + '_' + b.date;
-    if (!bMap[key]) bMap[key] = [];
-    bMap[key].push(b);
+  var allReturned = rids.every(function (rid) {
+    return partial.resources.some(function (r) { return r.id === rid; });
   });
-  var lMap = {};
-  leave.forEach(function (l) {
-    lMap[l.resource_id + '_' + l.date] = l;
-  });
-
-  var missing = false;
-  rids.forEach(function (rid) {
-    var r = partial.resources.find(function (x) { return x.id === rid; });
-    if (!r) {
-      missing = true;
-      return;
-    }
-    var util = typeof computeResourceUtilization === 'function'
-      ? computeResourceUtilization(r, days, bMap)
-      : null;
-    var rowHtml = isMonth
-      ? buildMonthResourceRow(r, days, bMap, lMap, util)
-      : buildResourceRow(r, days, bMap, lMap, util);
-
-    var sel = isMonth
-      ? '.m-day-cell[data-resource="' + rid + '"]'
-      : '.booking-cell[data-resource="' + rid + '"]';
-    var cell = document.querySelector(sel);
-    var tr = cell && cell.closest('tr');
-    if (!tr) {
-      missing = true;
-      return;
-    }
-    tr.outerHTML = rowHtml;
-  });
-
-  if (typeof applyProjectSpotlight === 'function') applyProjectSpotlight();
-
-  if (missing) {
+  if (!patchScheduleRows(rids) || !allReturned) {
     // Missing/new/inactive rows require a fresh complete resource list.
     if (window.apiCache) window.apiCache.invalidate(url);
     scheduleLoadSchedule({ immediate: true });
@@ -371,48 +333,7 @@ function renderScheduleRowsOptimistic(resourceIds, opts) {
 
   rebuildBookingIndex(_allBookings);
 
-  var isMonth = state.scheduleView === 'month';
-  var start = state.scheduleWeekStart || getMonday(new Date());
-  var days;
-  if (isMonth) {
-    days = [];
-    for (var w = 0; w < MONTH_WEEKS; w++) {
-      for (var d = 0; d < 7; d++) days.push(addDays(start, w * 7 + d));
-    }
-  } else {
-    days = weekDates(start);
-  }
-
-  var bMap = {};
-  _allBookings.forEach(function (b) {
-    var key = b.resource_id + '_' + b.date;
-    if (!bMap[key]) bMap[key] = [];
-    bMap[key].push(b);
-  });
-  var lMap = {};
-  _allLeave.forEach(function (l) {
-    lMap[l.resource_id + '_' + l.date] = l;
-  });
-
-  var resources = state.resources || [];
-  rids.forEach(function (rid) {
-    var r = resources.find(function (x) { return x.id === rid; });
-    if (!r) return;
-    var sel = isMonth
-      ? '.m-day-cell[data-resource="' + rid + '"]'
-      : '.booking-cell[data-resource="' + rid + '"]';
-    var cell = document.querySelector(sel);
-    var tr = cell && cell.closest('tr');
-    if (!tr) return;
-    var util = typeof computeResourceUtilization === 'function'
-      ? computeResourceUtilization(r, days, bMap)
-      : null;
-    tr.outerHTML = isMonth
-      ? buildMonthResourceRow(r, days, bMap, lMap, util)
-      : buildResourceRow(r, days, bMap, lMap, util);
-  });
-
-  if (typeof applyProjectSpotlight === 'function') applyProjectSpotlight();
+  patchScheduleRows(rids);
 
   var highlightIds = opts.highlightIds;
   if (highlightIds && highlightIds.length) {
@@ -434,7 +355,7 @@ function renderScheduleRowsOptimistic(resourceIds, opts) {
    Table header builder
    -------------------------------------------------- */
 function buildHeaderHTML(days, hMap) {
-  var html = '<table class="schedule-table"><thead><tr><th>' + t('schedule.resource') + '</th>';
+  var html = '<table class="schedule-table" role="grid" aria-label="' + escAttr(t('schedule.title')) + '"><thead><tr><th>' + t('schedule.resource') + '</th>';
   days.forEach(function (d) {
     var cls = [];
     if (isToday(d))   cls.push('today');
@@ -459,28 +380,21 @@ function buildHeaderHTML(days, hMap) {
 /* --------------------------------------------------
    Table body builder
    -------------------------------------------------- */
-function buildBodyHTML(days, teams, bMap, lMap, utilById) {
-  var html = '';
+function buildBodyHTML(days, teams, bMap, lMap) {
+  return Object.keys(teams).map(function (teamName) {
+    return buildTeamRowHTML(teamName, 'team-divider', '', days.length) +
+      teams[teamName].map(function (r) { return buildResourceRow(r, days, bMap, lMap, _utilById[r.id]); }).join('');
+  }).join('');
+}
 
-  Object.keys(teams).forEach(function (teamName) {
-    var members = teams[teamName];
-    var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-    html += '<tr class="team-divider is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td>' +
-      '<div class="team-header-inner">' +
-        '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-        '<span class="team-label">' + esc(teamName) + '</span>' +
-        '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + teamUtilizationPct(members, utilById) + '%</span>' +
-      '</div></td>';
-    for (var di = 0; di < days.length; di++) html += '<td></td>';
-    html += '</tr>';
-    if (!collapsed) {
-      members.forEach(function (r) {
-        html += buildResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
-      });
-    }
-  });
-
-  return html;
+/** Team heading with its collapse button; syncScheduleRows() fills in the numbers. */
+function buildTeamRowHTML(teamName, rowCls, cellCls, dayCount) {
+  return '<tr class="' + rowCls + ' is-collapsible" data-team="' + escAttr(teamName) + '"><td class="' + cellCls + '">' +
+    '<button type="button" class="team-header-inner" tabindex="-1" aria-expanded="true">' +
+      '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+      '<span class="team-label">' + esc(teamName) + '</span>' +
+      '<span class="team-meta"></span>' +
+    '</button></td>' + '<td></td>'.repeat(dayCount) + '</tr>';
 }
 
 /* --------------------------------------------------
@@ -616,8 +530,8 @@ function buildResourceRow(r, days, bMap, lMap, util) {
     ? '<img class="resource-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
     : '<div class="resource-avatar" style="background:' + (r.color || '#3B7DDD') + '">' + initial + '</div>';
 
-  var html = '<tr>' +
-    '<td><div class="resource-cell">' +
+  var html = '<tr data-rid="' + r.id + '">' +
+    '<td role="rowheader"><div class="resource-cell">' +
       avatarHtml +
       '<div class="resource-info">' +
         '<div class="resource-name">' + esc(r.name) + '</div>' +

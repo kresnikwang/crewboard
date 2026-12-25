@@ -1,20 +1,14 @@
 /* schedule/04-month.js — part of schedule module (bundled into schedule.js) */
-function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
+function buildMonthView(days, teams, bMap, lMap, hMap) {
   var totalDays = days.length;
 
-  /* --- Column widths (must use inline style on <col> AND explicit
-     table width; otherwise long booking content can stretch a body
-     cell wider than the corresponding header cell, breaking alignment
-     even with table-layout: fixed). --- */
-  var RES_COL_W = 220;
+  /* Both tables get the same explicit column and table widths, or long content could
+     stretch a body cell past its header even with table-layout: fixed. The name
+     column's width is a CSS variable because it is narrower on phones. */
   var DAY_COL_W = 60;
-  var totalTableW = RES_COL_W + totalDays * DAY_COL_W;
-
-  /* --- Build column group (ensures both tables share exact widths) --- */
-  var colgroupHTML = '<colgroup>';
-  colgroupHTML += '<col class="m-res-col" style="width:' + RES_COL_W + 'px">';
-  for (var ci = 0; ci < totalDays; ci++) colgroupHTML += '<col class="m-day-col" style="width:' + DAY_COL_W + 'px">';
-  colgroupHTML += '</colgroup>';
+  var tblStyle = ' style="width:calc(var(--name-col) + ' + (totalDays * DAY_COL_W) + 'px);table-layout:fixed"';
+  var colgroupHTML = '<colgroup><col class="m-res-col">' +
+    ('<col class="m-day-col" style="width:' + DAY_COL_W + 'px">').repeat(totalDays) + '</colgroup>';
 
   /* --- Build header row HTML (shared by header table) --- */
   var headerRowHTML = '<tr class="m-day-row">';
@@ -53,28 +47,12 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
   headerRowHTML += '</tr>';
 
   /* --- Build body rows --- */
-  var bodyHTML = '';
-  Object.keys(teams).forEach(function (teamName) {
-    var members = teams[teamName];
-    var collapsed = !!(typeof _collapsedTeams !== 'undefined' && _collapsedTeams[teamName]);
-    /* Team divider */
-    bodyHTML += '<tr class="m-team-row is-collapsible' + (collapsed ? ' is-collapsed' : '') + '" data-team="' + escAttr(teamName) + '"><td class="m-res-cell m-team-label">' +
-      '<div class="team-header-inner">' +
-        '<svg class="team-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-        '<span class="team-label">' + esc(teamName) + '</span>' +
-        '<span class="team-meta">' + esc(t('schedule.team_members', { count: members.length })) + ' · ' + teamUtilizationPct(members, utilById) + '%</span>' +
-      '</div></td>';
-    for (var di = 0; di < totalDays; di++) bodyHTML += '<td></td>';
-    bodyHTML += '</tr>';
-    if (!collapsed) {
-      members.forEach(function (r) {
-        bodyHTML += buildMonthResourceRow(r, days, bMap, lMap, utilById ? utilById[r.id] : null);
-      });
-    }
-  });
+  var bodyHTML = Object.keys(teams).map(function (teamName) {
+    return buildTeamRowHTML(teamName, 'm-team-row', 'm-res-cell m-team-label', totalDays) +
+      teams[teamName].map(function (r) { return buildMonthResourceRow(r, days, bMap, lMap, _utilById[r.id]); }).join('');
+  }).join('');
 
   /* --- Two-table layout: sticky header + scrollable body --- */
-  var tblStyle = ' style="width:' + totalTableW + 'px;table-layout:fixed"';
   var html = '<div class="month-scroll">';
   /* Sticky header table */
   html += '<div class="month-header-sticky">';
@@ -83,7 +61,7 @@ function buildMonthView(days, teams, bMap, lMap, hMap, resources, utilById) {
   html += '<thead>' + headerRowHTML + '</thead>';
   html += '</table></div>';
   /* Body table */
-  html += '<table class="month-table month-table-body"' + tblStyle + '>';
+  html += '<table class="month-table month-table-body" role="grid" aria-label="' + escAttr(t('schedule.title')) + '"' + tblStyle + '>';
   html += colgroupHTML;
   html += '<tbody>' + bodyHTML + '</tbody>';
   html += '</table></div>';
@@ -103,8 +81,8 @@ function buildMonthResourceRow(r, days, bMap, lMap, util) {
     ? '<img class="m-res-avatar" src="' + r.avatar + '" style="object-fit:cover;">'
     : '<div class="m-res-avatar" style="background:' + (r.color || '#3B7DDD') + '">' + initial + '</div>';
 
-  var html = '<tr>';
-  html += '<td class="m-res-cell"><div class="m-res-inner">' +
+  var html = '<tr data-rid="' + r.id + '">';
+  html += '<td class="m-res-cell" role="rowheader"><div class="m-res-inner">' +
     avatarHtml +
     '<div class="m-res-info"><div class="m-res-name">' + esc(r.name) + '</div>' +
     '<div class="m-res-role">' + esc(r.role || '') + '</div>' +
@@ -446,7 +424,7 @@ document.addEventListener('DOMContentLoaded', function () {
     // Ignore when typing in form fields or when a modal is open
     var tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
-    if (isModalOpen()) return;
+    if (isModalOpen() || bookingContextMenu.isOpen()) return;
     // Cmd/Ctrl + Z: Undo last schedule action
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
       if (typeof undoLastScheduleAction === 'function' && undoLastScheduleAction()) {

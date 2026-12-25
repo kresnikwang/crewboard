@@ -105,7 +105,6 @@
   position: sticky; left: calc(var(--name-col, 190px) + 8px);
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.month-table { --name-col: 220px; }
 .bar-label .booking-project { display: inline; max-width: none; }
 
 /* === Continuous booking bar (span) styles === */
@@ -663,11 +662,12 @@
 /* content-visibility removed — caused rendering issues on wide tables */
 .month-table th, .month-table td { border-bottom: 1px solid var(--border-subtle); border-right: 1px solid var(--border-subtle); }
 
+.month-scroll { --name-col: 220px; }
 /* Sticky resource name column */
 .month-table th.m-res-hd,
 .month-table td.m-res-cell {
   position: sticky; left: 0; z-index: 14; background: var(--surface);
-  width: 220px; min-width: 220px; max-width: 220px;
+  width: var(--name-col); min-width: var(--name-col); max-width: var(--name-col);
   border-right: 1px solid var(--border);
   box-shadow: 4px 0 12px -10px rgba(15, 23, 42, 0.14);
 }
@@ -712,7 +712,7 @@
 .m-week-label { font-weight: 500; color: var(--text-tertiary); }
 
 /* Column widths for month-view tables (keeps header & body aligned) */
-.m-res-col { width: 220px; min-width: 220px; }
+.m-res-col { width: var(--name-col); }
 .m-day-col { width: 60px; min-width: 60px; }
 
 /* Team divider in month view */
@@ -723,7 +723,6 @@
 }
 .month-table .m-team-row td.m-team-label {
   position: sticky; left: 0; z-index: 14; background: var(--bg);
-  width: 190px; min-width: 190px;
 }
 
 /* Resource cell in month view */
@@ -1267,6 +1266,9 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  /* a button: keep the table's look; the label may run over the empty cells beside it */
+  padding: 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit;
+  white-space: nowrap;
 }
 .team-chevron {
   color: var(--text-tertiary);
@@ -1584,9 +1586,70 @@
   color: var(--text-tertiary);
 }
 
+/* === KEYBOARD FOCUS + "MOVE TO…" MODE === */
+.booking-cell:focus-visible,
+.m-day-cell:focus-visible,
+.team-header-inner:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; box-shadow: none; }
+.schedule-grid :is(.booking-block, .m-booking, .m-leave):focus-visible {
+  outline: 2px solid var(--primary); outline-offset: 1px; z-index: 51; box-shadow: none;
+}
+/* Keep the focused day clear of the sticky header and name column */
+.schedule-grid { scroll-padding: 60px 0 0 190px; }
+.month-scroll { scroll-padding: 64px 0 0 var(--name-col); }
+.schedule-grid.is-placing :is(.booking-cell, .m-day-cell, .booking-block, .m-booking) { cursor: copy; }
+.schedule-grid.is-placing :is(.booking-block, .m-booking) > :is(.resize-handle, .resize-handle-left, .split-handle) { display: none; }
+.schedule-move-bar {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: max(20px, env(safe-area-inset-bottom, 0px)); z-index: 1030;
+  display: flex; align-items: center; gap: 12px;
+  width: max-content; max-width: calc(100vw - 24px);
+  padding: 8px 8px 8px 16px; border-radius: 12px;
+  background: #0F172A; color: #fff; font-size: 13px; line-height: 1.4;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.28);
+}
+.schedule-move-bar .btn { flex-shrink: 0; min-height: 36px; }
+/* Long press opens our menu, not text selection or the system callout */
+.booking-block, .m-booking { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+@media (pointer: coarse) {
+  .schedule-context-menu { min-width: 240px; max-width: 300px; }
+  .scm-item, .scm-hour-pill { min-height: 44px; }
+  .scm-hour-pill { min-width: 40px; }
+}
+
+/* Extra filters sit in the toolbar row; on phones they open from a button */
+.sched-filter-toggle { display: none; }
+.sched-filter-more { display: contents; }
+
 @media (max-width: 768px) {
-  .schedule-toolbar { padding: 8px 12px; gap: 6px; }
-  .sched-filter-search { width: 100%; }
-  .sched-filter-select { flex: 1; max-width: none; }
+  .schedule-toolbar { padding: 8px 12px; gap: 8px; }
+  .sched-filter-search { flex: 1; width: auto; min-width: 0; }
+  .sched-filter-search input { height: 40px; }
+  .sched-filter-toggle { display: inline-flex; min-height: 40px; gap: 4px; }
+  .sched-filter-count:not(:empty) {
+    min-width: 18px; padding: 0 5px; border-radius: 9px;
+    background: var(--primary); color: #fff; font-size: 11px; line-height: 18px;
+  }
+  .sched-filter-more { display: none; }
+  .sched-filter-more.is-open { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
+  .sched-filter-select { flex: 1 1 40%; min-width: 0; max-width: none; height: 40px; }
+  .sched-cap-pills { flex: 1 1 auto; }
+  .sched-cap-pill { flex: 1; min-height: 34px; }
+  .sched-toolbar-spacer { display: none; }
+  .month-scroll { --name-col: 132px; }
+  .m-res-cell { padding: 6px 6px 6px 10px; }
+  .m-res-inner { gap: 6px; }
+  .m-res-avatar { width: 28px; height: 28px; }
+  .m-res-name { font-size: 13px; }
+
+  /* Title + range | New booking, then navigation | week/month: two rows instead of four */
+  #page-schedule .page-header { flex-flow: row wrap; align-items: center; gap: 8px; padding: 8px 12px; }
+  #page-schedule .header-actions { display: contents; }
+  #page-schedule .page-header h1 { order: 1; }
+  #page-schedule .date-range { order: 2; flex: 1; min-width: 0; text-align: left; white-space: normal; }
+  #page-schedule #btn-add-booking { order: 3; width: auto; min-height: 40px; }
+  #page-schedule .page-header::after { content: ''; order: 4; width: 100%; height: 0; margin-top: -8px; }
+  #page-schedule #schedule-prev, #page-schedule #schedule-today, #page-schedule #schedule-next { order: 5; min-height: 40px; }
+  #page-schedule .view-toggle { order: 6; flex: 1; width: auto; }
+  #page-schedule .view-toggle .view-btn { flex: 1; }
   .sched-shortcuts-wrap { display: none; }
 }

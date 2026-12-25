@@ -234,6 +234,28 @@ function lookupBookingById(bookingId) {
   return _allBookings.find(function (b) { return b.id === bookingId; });
 }
 
+/** Click, tap or Enter: edit the booking or leave under `el`, or book its empty cell. */
+function activateScheduleTarget(el) {
+  var leaveEl = el.closest('[data-leave-id]');
+  if (leaveEl) {
+    var leaveId = parseInt(leaveEl.dataset.leaveId, 10);
+    var leaveEntry = _allLeave.find(function (l) { return l.id === leaveId; });
+    if (leaveEntry) showEditLeaveModal(leaveEntry);
+    return true;
+  }
+  var block = el.closest('.booking-block, .m-booking');
+  if (block) {
+    var bookingId = parseInt(block.dataset.bookingId, 10);
+    if (bookingId > 0) window.editBooking(bookingId);
+    return true;
+  }
+  var cell = el.closest('.booking-cell, .m-day-cell');
+  if (!cell) return false;
+  var rid = parseInt(cell.dataset.resource, 10);
+  if (canBookForResource(rid)) showBookingModal(null, rid, cell.dataset.date);
+  return true;
+}
+
 /**
  * One-time event delegation on #schedule-grid for:
  *  - split scissors (geometry)
@@ -361,33 +383,6 @@ function ensureSchedulePointerDelegation(scheduleGrid) {
 
     if (t.closest('.resize-handle, .resize-handle-left')) return;
 
-    // Leave edit
-    var leaveEl = t.closest('.leave-block[data-leave-id], .m-leave[data-leave-id]');
-    if (leaveEl) {
-      e.stopPropagation();
-      var leaveId = parseInt(leaveEl.dataset.leaveId, 10);
-      var leaveEntry = _allLeave.find(function (l) { return l.id === leaveId; });
-      if (leaveEntry) showEditLeaveModal(leaveEntry);
-      return;
-    }
-
-    // Booking edit
-    var block = t.closest('.booking-block, .m-booking');
-    if (block && !block.classList.contains('leave-block') && !block.classList.contains('m-leave')) {
-      e.stopPropagation();
-      var bookingId = parseInt(block.dataset.bookingId, 10);
-      if (bookingId && bookingId > 0) window.editBooking(bookingId);
-      return;
-    }
-
-    // Empty cell → create
-    var cell = t.closest('.booking-cell, .m-day-cell');
-    if (!cell || !scheduleGrid.contains(cell)) return;
-    if (t.closest('.booking-block, .leave-block, .m-booking, .m-leave')) return;
-    var rid = parseInt(cell.dataset.resource, 10);
-    var date = cell.dataset.date;
-    if (!rid || !date) return;
-    if (!canBookForResource(rid)) return;
-    showBookingModal(null, rid, date);
+    if (activateScheduleTarget(t)) e.stopPropagation();
   }, true);
 }

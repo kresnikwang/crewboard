@@ -1677,7 +1677,7 @@ body.modal-open {
   .schedule-table td:first-child { padding-left: 12px; padding-right: 8px; }
   .schedule-table .resource-cell { gap: 6px; }
   .schedule-table .resource-avatar { width: 28px; height: 28px; }
-  .schedule-grid { scroll-padding-inline-start: 132px; }
+  .schedule-grid { scroll-padding-left: 132px; }
   .btn-icon { min-width: 40px; min-height: 40px; }
   .col-actions .btn-icon, .pc-row-archived .col-actions button { opacity: 1; }
   .ts-footer .ts-sync-hint { flex: 1 1 180px; }

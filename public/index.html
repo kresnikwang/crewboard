@@ -356,6 +356,8 @@
             <input type="text" id="schedule-filter-search" autocomplete="off" spellcheck="false" data-i18n-placeholder="schedule.filter_search" data-i18n-aria-label="schedule.filter_search" placeholder="搜索人员 / 团队 / 拼音…" aria-label="搜索人员">
             <button type="button" class="sched-search-clear" id="schedule-search-clear" hidden aria-label="清除" data-i18n-aria-label="common.clear">×</button>
           </div>
+          <button type="button" class="btn btn-outline sched-filter-toggle" id="schedule-filter-toggle" aria-expanded="false" aria-controls="schedule-filter-more"><span data-i18n="schedule.filter_more">筛选</span><span class="sched-filter-count"></span></button>
+          <div class="sched-filter-more" id="schedule-filter-more">
           <select id="schedule-filter-team" class="sched-filter-select" aria-label="团队筛选" data-i18n-aria-label="schedule.filter_all_teams">
             <option value="" data-i18n="schedule.filter_all_teams">全部团队</option>
           </select>
@@ -368,6 +370,7 @@
             <button type="button" class="sched-cap-pill" data-cap="overloaded" data-i18n="schedule.filter_cap_over">超负荷</button>
           </div>
           <button type="button" class="sched-filter-reset" id="schedule-filter-clear" hidden data-i18n="schedule.filter_clear">清除筛选</button>
+          </div>
           <div class="sched-toolbar-spacer"></div>
           <div class="sched-shortcuts-wrap">
             <button type="button" class="sched-shortcuts-btn" id="btn-schedule-shortcuts" aria-haspopup="dialog" aria-expanded="false" aria-controls="schedule-shortcuts-popover" title="键盘快捷键 (?)" data-i18n-title="schedule.shortcuts_title">?</button>
